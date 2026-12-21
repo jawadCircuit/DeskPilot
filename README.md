@@ -6,6 +6,7 @@
 
 **Your open computer-use copilot for Windows.**
 
+[![Release](https://img.shields.io/github/v/release/jawadCircuit/DeskPilot?color=brightgreen)](https://github.com/jawadCircuit/DeskPilot/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6.svg)](#requirements)
 [![Python: 3.14](https://img.shields.io/badge/python-3.14-3776AB.svg)](#run-from-source--rebuild--test)
@@ -48,7 +49,7 @@ A 100-second, 1920×1080 product film with an original soundtrack — rendered e
 
 ## Quick start
 
-1. **Get the app** — build `dist\DeskPilot.exe` (see [Run from source / rebuild / test](#run-from-source--rebuild--test)) or run straight from source.
+1. **Get the app** — download **[`DeskPilot.exe`](https://github.com/jawadCircuit/DeskPilot/releases/latest)** from Releases (one file, no installer), or build it yourself / run straight from source (see [Run from source / rebuild / test](#run-from-source--rebuild--test)). Windows SmartScreen may warn about a new unsigned exe — choose *More info → Run anyway*.
 2. Open **Settings**, pick a provider and paste your API key:
    - **Google Gemini** (recommended) — unlocks native Gemini, real-time Gemini Live voice and Gemini speech models. Get a key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
    - **OpenAI**, **OpenRouter**, **Groq** or **Custom (OpenAI-compatible)** — any server that speaks `/v1/chat/completions` (vLLM, LiteLLM, Together, Fireworks, …).
