@@ -1,0 +1,23 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# Build output
+build/
+dist/
+*.spec
+
+# Generated UI screenshots (the curated ones used by the README live in docs/screenshots)
+artifacts/
+
+# Local secrets — never commit API keys or personal settings
+.env
+.env.*
+config.json
+secrets.*
+*.key
+*.pem
+*.log
