@@ -975,6 +975,78 @@ def test_voice_live_model_fallback(monkeypatch):
         live.stop()
 
 
+def test_voice_live_connect_bounds(monkeypatch):
+    """A server that accepts the socket but never finishes setup must not leave Live on
+    'Connecting to Gemini Live…' forever: bounded retries with feedback, Stop cancels at once,
+    stale-session events are dropped, and auto falls back to on-device speech."""
+    live = MockLiveServer().start()
+    live.silent_setup = True
+    monkeypatch.setattr(voice, "MicStream", FakeMic)
+    monkeypatch.setattr(voice, "LIVE_OPEN_TIMEOUT_S", 1.5)
+    monkeypatch.setattr(voice, "LIVE_SETUP_TIMEOUT_S", 1.2)
+    monkeypatch.setattr(voice, "LIVE_CONNECT_BUDGET_S", 6.0)
+    monkeypatch.setattr(local_speech, "local_available", lambda: True)
+    monkeypatch.setattr(local_speech, "stt_available", lambda: True)
+    monkeypatch.setattr(local_speech, "tts_available", lambda: False)
+    FakeMic.instances.clear()
+    try:
+        base = type("M", (), {"gemini_base": live.ws_base})()
+        cfg = _gemini_cfg(base, live_model="gemini-4-live", models_cache=["gemini-4-live"])
+
+        # 1) Stalled handshake: connecting -> retry note -> error -> off(connect_failed), bounded.
+        events: list[tuple[str, dict]] = []
+        sess = voice.LiveSession(cfg, lambda e, d: events.append((e, d)), DummyPlayer())
+        t0 = time.monotonic()
+        sess.start()
+        wait_until(lambda: any(e == "state" and d.get("reason") == "connect_failed" for e, d in events), 8, "stalled setup gives up")
+        assert time.monotonic() - t0 < 6.0, "must give up within the connect budget"
+        assert [s["setup"]["model"] for s in live.setups] == ["models/gemini-4-live", "models/gemini-4-live"], live.setups
+        assert "sessionResumption" in live.setups[0]["setup"] and "sessionResumption" not in live.setups[1]["setup"]
+        names = [e for e, _ in events]
+        assert names == ["state", "info", "error", "state"], names
+        info = events[1][1]["message"]
+        assert "didn't finish setting up" in info and "retrying once" in info, info
+        assert events[2][1]["message"].startswith("Gemini Live setup failed:"), events[2]
+        assert events[3][1] == {"state": "off", "reason": "connect_failed"}, events[3]
+
+        # 2) Stop while stalled: immediate, no second connection, no spurious error/state.
+        live.setups.clear(); conns = live.connections; events.clear()
+        sess2 = voice.LiveSession(cfg, lambda e, d: events.append((e, d)), DummyPlayer())
+        sess2.start()
+        wait_until(lambda: len(live.setups) == 1, 5, "first setup reaches the stalled server")
+        ts = time.monotonic()
+        sess2.stop()
+        assert time.monotonic() - ts < 2.0, "Stop must cancel a pending connect at once"
+        time.sleep(1.5)
+        assert live.connections == conns + 1, "a stopped session must not open another connection"
+        assert [e for e, _ in events] == ["state"], events
+
+        # 3) VoiceManager: stalled Live ends in the on-device engine, with a clear note.
+        events.clear()
+        vm = VoiceManager(lambda e, d: events.append((e, d)), DummyPlayer(), DummyClip())
+        vm.start(cfg)
+        wait_until(lambda: vm.mode == "local" and any(
+            e == "state" and d.get("state") == "listening" and d.get("mode") == "local" for e, d in events
+        ), 10, "fallback to on-device voice after stalled live")
+        assert any(e == "info" and "switching to local voice" in d.get("message", "") for e, d in events), events
+        vm.stop()
+
+        # 4) A stopped / superseded live session can no longer touch the relayed state.
+        old = None
+        vm2 = VoiceManager(lambda e, d: events.append((e, d)), DummyPlayer(), DummyClip())
+        vm2.start(cfg)
+        old = vm2._live
+        assert old is not None
+        vm2.stop(emit_state=False)
+        events.clear()
+        old.emit("state", {"state": "connecting", "model": "gemini-4-live"})
+        old.emit("error", {"message": "stale error"})
+        old.emit("state", {"state": "off", "reason": "connect_failed"})
+        assert events == [], events
+    finally:
+        live.stop()
+
+
 def test_voice_manager_selection(mock: MockHTTPServer, monkeypatch):
     vm = VoiceManager(lambda e, d: None, DummyPlayer(), DummyClip())
     g = _gemini_cfg(mock)
@@ -1590,6 +1662,7 @@ def main() -> int:
         ("agent stop during model call", lambda: test_agent_stop_during_llm(_Monkey())),
         ("Gemini Live voice", lambda: test_voice_live(_Monkey())),
         ("Gemini Live model fallback", lambda: test_voice_live_model_fallback(_Monkey())),
+        ("Gemini Live stalled connect is bounded + cancellable", lambda: test_voice_live_connect_bounds(_Monkey())),
         ("voice mode selection (auto -> Live / local / cloud)", lambda: test_voice_manager_selection(mock, _Monkey())),
         ("local on-device voice engine", lambda: test_local_voice_engine(mock, _Monkey())),
         ("silent fallback voice", lambda: test_silent_voice(mock)),

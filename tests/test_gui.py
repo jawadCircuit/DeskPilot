@@ -842,6 +842,59 @@ def test_live_voice_flow(mock: MockHTTPServer) -> None:
         live.stop()
 
 
+def test_live_connecting_queues_typed_message(mock: MockHTTPServer) -> None:
+    """A message typed while Gemini Live is still connecting is held and sent automatically once
+    the session is ready (instead of only saying 'Still connecting')."""
+    live = MockLiveServer().start()
+    live.setup_delay = 1.6
+    orig_ws = voice_mod.gemini_ws_url
+    orig_mic = voice_mod.MicStream
+    voice_mod.gemini_ws_url = lambda base, key: orig_ws(live.ws_base, key)
+    voice_mod.MicStream = FakeMic
+    FakeMic.instances.clear()
+    win, fake, cfg = make_window(
+        mock, provider="gemini", base_url=mock.gemini_base, api_key=GEMINI_KEY, native_gemini=True,
+        model="auto", voice_mode="live", live_model="auto",
+    )
+    try:
+        wait_idle(win)
+        wait_until(lambda: win._cached_models(), 6, "gemini models fetched")
+        win.show_page("voice")
+        pump(60)
+        win.voice_toggle_btn.click()
+        wait_until(lambda: win._voice_online and win._voice_state == "connecting", 4, "live connecting")
+        pump(40)
+        assert win.orb_state.text() == "Connecting to Gemini Live…", win.orb_state.text()
+        # Type + Send before setup completes: the text stays in the box and is queued.
+        win.voice_input.setPlainText("hello from the queue")
+        win.voice_send_btn.click()
+        pump(40)
+        assert win._voice_state == "connecting", win._voice_state
+        assert win.voice_input.toPlainText() == "hello from the queue", "the queued text must not be lost"
+        assert any("still connecting" in t.lower() and "will be sent" in t.lower() for t in _infos(win.voice_feed)), _infos(win.voice_feed)
+        assert not any(b.role == "user" for b in _bubbles(win.voice_feed)), "not sent before the session is ready"
+        # Once Live is ready the queued message goes out by itself, exactly once.
+        wait_until(lambda: win._voice_state == "listening" and win.voice.live_ready(), 8, "live ready")
+        wait_until(lambda: any(b.role == "user" for b in _bubbles(win.voice_feed)), 6, "queued message sent")
+        wait_until(lambda: any(b.role == "assistant" and b.text() == live.text_reply for b in _bubbles(win.voice_feed)), 8, "queued message answered")
+        pump(150)
+        assert win.voice_input.toPlainText() == "", win.voice_input.toPlainText()
+        assert win._pending_send == ""
+        user_b = [b for b in _bubbles(win.voice_feed) if b.role == "user"]
+        assert [b.text() for b in user_b] == ["hello from the queue"], [b.text() for b in user_b]
+        sent = [c["turns"][0]["parts"][0]["text"] for c in live.client_contents]
+        assert sent == ["hello from the queue"], sent
+        # Stop clears any held message.
+        win.voice_toggle_btn.click()
+        wait_until(lambda: not win._voice_online and win.voice.mode == "off", 6, "voice stopped")
+        assert win._pending_send == ""
+    finally:
+        voice_mod.gemini_ws_url = orig_ws
+        voice_mod.MicStream = orig_mic
+        close_window(win)
+        live.stop()
+
+
 # ----------------------------------------------------------------------------
 # Group 5: silent fallback through the GUI (OpenAI-compatible mock) + hotkey
 # ----------------------------------------------------------------------------
@@ -1433,6 +1486,7 @@ def main() -> int:
         ("settings, models, connection", lambda: test_settings_and_models(mock)),
         ("typed task flow (OpenAI-compatible)", lambda: test_typed_task_flow(mock)),
         ("Gemini Live voice + tool task", lambda: test_live_voice_flow(mock)),
+        ("message typed while Live connects is queued + sent", lambda: test_live_connecting_queues_typed_message(mock)),
         ("silent voice + hotkey", lambda: test_silent_voice_and_hotkey(mock)),
         ("Live connect failure -> local voice fallback", lambda: test_live_connect_failure_falls_back(mock)),
         ("auto local voice for text-only providers + dropdown", lambda: test_local_voice_auto(mock)),

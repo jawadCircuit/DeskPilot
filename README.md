@@ -134,8 +134,8 @@ app/
   ui/              PySide6 GUI: main_window, widgets, theme (painted icons/logo), overlay, help_page
 tests/
   mock_services.py local mock OpenAI-compatible + Gemini REST + Gemini Live WebSocket servers
-  test_core.py     offline core tests (20 groups: config + DPAPI, client protocols, model fallback, voice engines incl. local voice, agent loop, actuator/vision, …)
-  test_gui.py      offscreen GUI tests against the mocks (12 groups: pages, live/local/silent voice, local-voice auto pick + engine menu, theme switch, stale-lock recovery, task safety, API key never shown) + screenshot generator
+  test_core.py     offline core tests (21 groups: config + DPAPI, client protocols, model fallback, voice engines incl. local voice, stalled Live connect bounds, agent loop, actuator/vision, …)
+  test_gui.py      offscreen GUI tests against the mocks (13 groups: pages, live/local/silent voice, message queued while Live connects, local-voice auto pick + engine menu, theme switch, stale-lock recovery, task safety, API key never shown) + screenshot generator
 tools/
   make_icon.py     renders assets/icon.ico + icon.png from the UI's vector mark
   build_exe.py     PyInstaller build → dist\DeskPilot.exe

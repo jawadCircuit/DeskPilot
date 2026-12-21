@@ -330,6 +330,14 @@ POST_TOOL_ACK_MUTE_S = 6.0
 # first acknowledgement, so the follow-up reply after the tool result is muted as a duplicate.
 ACK_RECENT_S = 8.0
 
+# Connection budget for one Live session. A healthy connect finishes in about a second; these
+# bounds make sure a server that accepts the socket but never finishes setup can't leave the UI
+# on "Connecting to Gemini Live…" for minutes without feedback.
+LIVE_OPEN_TIMEOUT_S = 6.0      # TCP + TLS + WebSocket handshake per attempt
+LIVE_SETUP_TIMEOUT_S = 8.0     # wait for setupComplete after sending setup
+LIVE_CONNECT_BUDGET_S = 32.0   # total time one _connect() call may spend trying
+LIVE_CONNECT_ATTEMPTS = 2      # full setup first, then the minimal one
+
 
 class LiveSession:
     """One Gemini Live conversation (own thread). Reconnects + resumes automatically."""
@@ -789,32 +797,73 @@ class LiveSession:
         return {"setup": setup}
 
     def _connect(self) -> bool:
-        """Open the WebSocket and complete setup. Returns True when ready."""
-        from websockets.exceptions import InvalidStatus
+        """Open the WebSocket and complete setup. Returns True when ready.
+
+        Bounded in time and cancellable: each attempt caps the handshake and the wait for
+        setupComplete, the whole call has a budget, and a stop request ends it at once (no new
+        socket is opened after Stop, and no spurious error is emitted).
+        """
+        from websockets.exceptions import ConnectionClosed, InvalidStatus
         from websockets.sync.client import connect
 
         url = gemini_ws_url(self.base_url, self.api_key)
         parsed = urlparse(url)
         is_local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
         last_err = ""
-        for attempt in range(3):
-            variant = 0 if attempt < 2 else 1
-            ws = None
+        budget_end = time.monotonic() + LIVE_CONNECT_BUDGET_S
+        attempt = 0
+        while attempt < LIVE_CONNECT_ATTEMPTS and not self._stop.is_set():
+            remaining = budget_end - time.monotonic()
+            if remaining < 2.0:
+                break
+            open_timeout = min(LIVE_OPEN_TIMEOUT_S, remaining)
+            setup_timeout = min(LIVE_SETUP_TIMEOUT_S, max(1.0, remaining - open_timeout))
+            variant = 0 if attempt == 0 else 1
+            attempt += 1
             try:
                 ws = connect(
-                    url, open_timeout=12, close_timeout=3, max_size=32 * 1024 * 1024,
+                    url, open_timeout=open_timeout, close_timeout=3, max_size=32 * 1024 * 1024,
                     ping_interval=20, ping_timeout=20, proxy=None if is_local else True,
                 )
+            except InvalidStatus as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", 0)
+                body = ""
+                try:
+                    body = bytes(exc.response.body or b"")[:600].decode("utf-8", "replace")
+                except Exception:
+                    body = ""
+                detail = self._extract_error_from_text(body) or str(exc)
+                if not self._stop.is_set():
+                    self.emit("error", {"message": self._friendly_ws_error(status, detail)})
+                return False
+            except ssl.SSLError as exc:
+                if not self._stop.is_set():
+                    self.emit("error", {"message": f"Secure connection to Gemini Live failed: {exc}"})
+                return False
+            except OSError as exc:
+                if not self._stop.is_set():
+                    self.emit("error", {"message": f"Couldn't reach Gemini Live: {exc}"})
+                return False
+            except Exception as exc:  # noqa: BLE001
+                if not self._stop.is_set():
+                    self.emit("error", {"message": f"Gemini Live connection error: {type(exc).__name__}: {exc}"})
+                return False
+            try:
+                if self._stop.is_set():
+                    return False
                 with self._ws_lock:
                     self._ws = ws
                 ws.send(json.dumps(self._setup_message(variant, self._handle)))
                 # Wait for setupComplete (or an early close / error message).
-                deadline = time.monotonic() + 20.0
+                deadline = time.monotonic() + setup_timeout
                 while time.monotonic() < deadline and not self._stop.is_set():
                     try:
-                        raw = ws.recv(timeout=0.5)
+                        raw = ws.recv(timeout=0.25)
                     except TimeoutError:
                         continue
+                    except (ConnectionClosed, OSError) as exc:
+                        last_err = f"Connection closed during setup ({exc})"
+                        break
                     msg = self._decode(raw)
                     if msg is None:
                         continue
@@ -826,44 +875,30 @@ class LiveSession:
                         last_err = self._error_text(msg)
                         break
                     # Some servers push early serverContent; ignore while setting up.
-                last_err = last_err or "Live session setup did not complete."
-                self._safe_close(ws)
-                if self._looks_like_model_problem(last_err):
-                    self._model_failures += 1
-                    if self._model_failures >= len(self.model_candidates):
-                        self.emit("fatal", {"message": f"Gemini Live refused every candidate model: {last_err}", "kind": "model"})
-                        self._stop.set()
-                        return False
-                    if self._next_model():
-                        attempt -= 1  # retry with the next candidate
-                        continue
-                if variant == 0:
-                    continue  # try the minimal setup
-                self.emit("error", {"message": f"Gemini Live setup failed: {last_err}"})
-            except InvalidStatus as exc:
-                status = getattr(getattr(exc, "response", None), "status_code", 0)
-                body = ""
-                try:
-                    body = bytes(exc.response.body or b"")[:600].decode("utf-8", "replace")
-                except Exception:
-                    body = ""
-                detail = self._extract_error_from_text(body) or str(exc)
-                self.emit("error", {"message": self._friendly_ws_error(status, detail)})
-                return False
-            except ssl.SSLError as exc:
-                self.emit("error", {"message": f"Secure connection to Gemini Live failed: {exc}"})
-                return False
-            except OSError as exc:
-                last_err = str(exc)
-                self.emit("error", {"message": f"Couldn't reach Gemini Live: {last_err}"})
-                return False
-            except Exception as exc:  # noqa: BLE001
-                last_err = f"{type(exc).__name__}: {exc}"
-                self.emit("error", {"message": f"Gemini Live connection error: {last_err}"})
-                return False
+            except (ConnectionClosed, OSError) as exc:
+                last_err = f"Connection lost during setup ({exc})"
             finally:
                 if not self._ready.is_set():
                     self._safe_close(ws)
+            if self._stop.is_set():
+                return False
+            last_err = last_err or "Live session setup did not complete."
+            if self._looks_like_model_problem(last_err):
+                self._model_failures += 1
+                if self._model_failures >= len(self.model_candidates):
+                    self.emit("fatal", {"message": f"Gemini Live refused every candidate model: {last_err}", "kind": "model"})
+                    self._stop.set()
+                    return False
+                if self._next_model():
+                    attempt -= 1  # trying another model doesn't use up a connection attempt
+                    continue
+            if variant == 0 and attempt < LIVE_CONNECT_ATTEMPTS and (budget_end - time.monotonic()) > 2.0:
+                self.emit("info", {"message": f"Gemini Live didn't finish setting up ({last_err[:100]}) - retrying once with a minimal setup…"})
+                continue
+            self.emit("error", {"message": f"Gemini Live setup failed: {last_err}"})
+            return False
+        if not self._stop.is_set():
+            self.emit("error", {"message": f"Gemini Live setup failed: {last_err or 'Live session setup did not complete.'}"})
         return False
 
     def _next_model(self) -> bool:
@@ -946,7 +981,8 @@ class LiveSession:
         self._stop_wake_listener()
         self._ready.clear()
         if not self._stop.is_set():
-            self.emit("state", {"state": "off", "reason": "closed"})
+            # The live session ended and could not be resumed (not a user stop): fall back.
+            self.emit("state", {"state": "off", "reason": "connect_failed"})
 
     def _receive_loop(self) -> None:
         from websockets.exceptions import ConnectionClosed
@@ -992,8 +1028,8 @@ class LiveSession:
             if self._connect():
                 reconnects = 0
                 self.emit("state", {"state": self._live_idle_state(), "model": self.model, "voice": self.voice})
-            elif self._stop.is_set():
-                break
+            else:
+                break  # stopped, or the session couldn't be resumed: let _run report it
         self._ready.clear()
 
     def _on_closed(self, exc: Any) -> None:
@@ -1842,6 +1878,8 @@ class VoiceManager:
                               on_stop=self.on_stop, model_candidates=cands)
 
         def relay_with_fallback(event: str, data: dict[str, Any]) -> None:
+            if self._live is not session:
+                return  # a stopped or superseded session must never touch the current state
             if event == "fatal" and data.get("kind") == "model":
                 self._fallback_from_live(str(data.get("message") or "Live model unavailable"))
                 return

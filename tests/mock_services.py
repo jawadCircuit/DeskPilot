@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -291,6 +292,11 @@ class MockLiveServer:
         self.close_on_setup_code: int | None = None
         self.close_on_setup_reason = ""
         self.reject_models: set[str] = set()
+        # Stalled-server simulation: accept the socket and the setup message, never answer it.
+        self.silent_setup = False
+        # Slow handshake: wait this many seconds before answering setup (still sends setupComplete).
+        self.setup_delay = 0.0
+        self.connections = 0
         self._tool_sent = False
         self._server = None
         self._thread = None
@@ -325,11 +331,23 @@ class MockLiveServer:
 
     def _handler(self, ws) -> None:
         try:
+            self.connections += 1
             self.paths.append(getattr(getattr(ws, "request", None), "path", "") or "")
             raw = ws.recv(timeout=10)
             setup = json.loads(raw)
             self.setups.append(setup)
             model = str((setup.get("setup") or {}).get("model") or "")
+            if self.silent_setup:
+                # Never send setupComplete: the client has to time out and recover by itself.
+                while True:
+                    try:
+                        ws.recv(timeout=30)
+                    except TimeoutError:
+                        continue
+                    except Exception:
+                        return
+            if self.setup_delay > 0:
+                time.sleep(self.setup_delay)
             if self.close_on_setup_code is not None:
                 ws.close(self.close_on_setup_code, self.close_on_setup_reason)
                 return

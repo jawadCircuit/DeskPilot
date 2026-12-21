@@ -179,6 +179,7 @@ class MainWindow(QMainWindow):
         self._step_cards: dict[int, StepCard] = {}
         self._live_bubble: BubbleRow | None = None
         self._user_live_bubble: BubbleRow | None = None
+        self._pending_send = ""   # message typed while Gemini Live was still connecting
         self._voice_has_messages = False
         self._feed_has_items = False
         self._testing = False
@@ -1613,6 +1614,7 @@ class MainWindow(QMainWindow):
 
     def _start_voice(self) -> None:
         cfgd = self.cfg.as_dict()
+        self._pending_send = ""
         mode = self.voice.preferred_mode_for(cfgd)
         if mode == "off":
             self._voice_line("Voice is off — add an API key in Settings to turn it on.", "warn")
@@ -1637,6 +1639,7 @@ class MainWindow(QMainWindow):
     def _stop_voice(self) -> None:
         self._live_bubble = None
         self._user_live_bubble = None
+        self._pending_send = ""
         try:
             self.voice.stop()
         except Exception:
@@ -1703,8 +1706,24 @@ class MainWindow(QMainWindow):
             return
         if self.voice.send_text(text):
             self.voice_input.setPlainText("")
+            self._pending_send = ""
+        elif self._voice_mode == "live" and self._voice_state in ("connecting", "reconnecting"):
+            # Live is still negotiating: hold the message and send it the moment it is ready.
+            self._pending_send = text
+            self._voice_line("Gemini Live is still connecting — your message will be sent as soon as it's ready.", "info")
         else:
             self._voice_line("Still connecting — try sending again in a second.", "info")
+
+    def _flush_pending_send(self) -> None:
+        """Send the message typed while Live was connecting, once the session is ready."""
+        text, self._pending_send = self._pending_send, ""
+        if not text or not self._voice_online or self._voice_mode != "live" or not self.voice.live_ready():
+            return
+        if self.voice_input.toPlainText().strip() == text:
+            self.voice_input.setPlainText("")
+        if not self.voice.send_text(text):
+            self.voice_input.setPlainText(text)
+            self._voice_line("Gemini Live dropped the session — press Send to try again.", "warn")
 
     def _voice_send_later(self, text: str) -> None:
         if not self._voice_online:
@@ -1726,6 +1745,7 @@ class MainWindow(QMainWindow):
                 self._voice_mode = "off"
                 self._live_bubble = None
                 self._user_live_bubble = None
+                self._pending_send = ""
                 if str(d.get("reason") or "") == "connect_failed":
                     self._voice_line(
                         "Couldn't reach Gemini Live. Use the Local voice or Silent fallback engine, or check your key and connection in Settings.",
@@ -1736,7 +1756,11 @@ class MainWindow(QMainWindow):
                 self._voice_state = st
                 modes = ("live", "silent", "local")
                 self._voice_mode = mode if mode in modes else (self._voice_mode if self._voice_mode in modes else "silent")
+                if self._voice_mode != "live":
+                    self._pending_send = ""
             self._sync_voice_ui()
+            if st in ("listening", "waiting") and self._pending_send:
+                self._flush_pending_send()
         elif name == "user_text":
             text = str(d.get("text") or "")
             if d.get("final"):
