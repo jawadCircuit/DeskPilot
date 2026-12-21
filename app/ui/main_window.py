@@ -2225,17 +2225,33 @@ class MainWindow(QMainWindow):
         else:
             self.preview_caption.setText("Needs attention")
         # ---- hand the outcome back to the voice engine -------------------------
+        # Errors are never read aloud: a failed task is shown as a text line in the Voice feed.
+        # Success summaries are still spoken as before.
+        failed = (not ok) and (not stopped)
+        error_text = (err or msg or "The task failed.").strip()
         if source == "live":
             status = "success" if ok else ("stopped" if stopped else "failed")
-            self.voice.live_send_context(f"[COMPUTER_TASK_RESULT] status={status}; steps={steps}; message={summary[:700]}")
+            if failed:
+                self._voice_line(f"Task failed: {error_text}", "error")
+                # Tell the model the task ended, but keep the error details out of its mouth:
+                # they are already on screen as text and must not be spoken.
+                self.voice.live_send_context(
+                    f"[COMPUTER_TASK_RESULT] status=failed; steps={steps}; "
+                    "The error details are already shown to the user as text on screen. Do NOT read, "
+                    "repeat or describe the error aloud - reply with at most one short neutral sentence "
+                    "like 'Sorry, that didn't work.' or stay silent."
+                )
+            else:
+                self.voice.live_send_context(f"[COMPUTER_TASK_RESULT] status={status}; steps={steps}; message={summary[:700]}")
         elif source == "voice":
-            if self.cfg.get("speak_replies", True) and self._voice_online:
+            if failed:
+                if self._voice_online:
+                    self._voice_line(f"Task failed: {error_text}", "error")
+            elif self.cfg.get("speak_replies", True) and self._voice_online:
                 if ok and speak_text:
                     self.voice.speak_text(speak_text)
                 elif ok and msg:
                     self.voice.speak_text(msg)
-                elif not ok and not stopped:
-                    self.voice.speak_text("Sorry, the task failed. " + (err or msg))
         self._sync_voice_ui()
 
     def _update_pill(self) -> None:

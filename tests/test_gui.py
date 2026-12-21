@@ -895,6 +895,159 @@ def test_live_connecting_queues_typed_message(mock: MockHTTPServer) -> None:
         live.stop()
 
 
+def test_voice_task_error_is_text_only(mock: MockHTTPServer) -> None:
+    """A failed voice-started task is shown as a text line in the Voice feed - never read aloud:
+    the local voice engine does not call TTS for the error (success summaries are still spoken),
+    and Gemini Live is not handed the error details to narrate (only a neutral 'don't say it' note)."""
+    st = mock.state
+    # ---------- (a) local voice: router -> desktop task -> provider 503 on the screenshot ------
+    orig_mic = voice_mod.MicStream
+    orig_capture = agent_mod.capture_screen
+    orig_local = {n: getattr(local_speech, n) for n in ("local_available", "stt_available", "tts_available", "voice_name", "transcribe", "synthesize_wav")}
+    tts_calls: list[str] = []
+    voice_mod.MicStream = FakeMic
+    FakeMic.instances.clear()
+    local_speech.local_available = lambda: True
+    local_speech.stt_available = lambda: True
+    local_speech.tts_available = lambda: True
+    local_speech.voice_name = lambda: "Microsoft Zira Desktop"
+    local_speech.transcribe = lambda wav, on_status=None: "please open notepad"
+    def fake_synth(text, voice="auto"):
+        tts_calls.append(text)
+        return b"RIFF" + b"\x00" * 60
+    local_speech.synthesize_wav = fake_synth
+    agent_mod.capture_screen = lambda max_width=1400: vision.Capture(
+        jpeg=GOOD_JPEG, width=1280, height=720, rect=(0, 0, 1280, 720))
+    win, fake, cfg = make_window(mock, voice_mode="local", pause_on_mouse=False)
+    # Complete clip playback immediately so each spoken turn finishes quickly.
+    win.clip_player.play = lambda data, fmt, on_done=None: on_done and on_done()  # type: ignore[method-assign]
+    try:
+        wait_idle(win)
+        wait_until(lambda: win._cached_models(), 6, "models fetched")
+        win.show_page("voice")
+        pump(60)
+        win.voice_toggle_btn.click()
+        wait_until(lambda: win._voice_online and win._voice_mode == "local" and win._voice_state == "listening", 8, "local listening")
+        pump(100)
+
+        # Router says "computer"; the agent's first screenshot step gets HTTP 503 from the provider.
+        st.openai_replies = ['{"mode":"computer","reply":"On it.","task":"Open Notepad and type hello"}']
+        st.chat_image_error_status = 503
+        win.voice_input.setPlainText("Please open Notepad and type hello")
+        win.voice_send_btn.click()
+
+        def failed_lines() -> list[InfoLine]:
+            return [w for w in win.voice_feed.items() if isinstance(w, InfoLine) and w.text().startswith("Task failed:")]
+
+        wait_until(lambda: bool(failed_lines()) and not win._task_active.is_set(), 20, "task failure shown as text")
+        pump(300)
+        assert win._task_source == "voice", win._task_source
+        infos = failed_lines()
+        assert len(infos) == 1 and infos[0]._kind == "error", [(w.text(), w._kind) for w in infos]
+        assert "503" in infos[0].text(), infos[0].text()
+        # The error is TEXT ONLY: TTS said the acknowledgement, never the failure.
+        assert "On it." in tts_calls, tts_calls
+        assert not any(("task failed" in c.lower() or "503" in c or "screenshot" in c.lower() or "error" in c.lower()) for c in tts_calls), \
+            f"the error must not be spoken: {tts_calls}"
+        bubbles = _bubbles(win.voice_feed)
+        assert not any("Task failed" in b.text() or "503" in b.text() for b in bubbles), [b.text() for b in bubbles]
+        # The Control feed still shows the agent's error as text as well.
+        assert any("503" in t for t in _infos(win.feed)), _infos(win.feed)[-4:]
+        shot(win, "voice_task_error_text")
+
+        # Success summaries are still spoken by the local engine (only failures became text-only).
+        wait_until(lambda: win._voice_state == "listening" and not win._task_active.is_set(), 8, "local voice idle again")
+        fake.hook = lambda call: time.sleep(0.15)
+        st.chat_image_error_status = 0
+        tts_calls.clear()
+        st.openai_replies = [
+            '{"mode":"computer","reply":"On it.","task":"Open Notepad and type hello again"}',
+            _step_json("Type hello.", [{"type": "type", "text": "hello"}]),
+            _step_json("Done.", [{"type": "done", "message": "Typed hello."}], speak="All done - typed hello."),
+        ]
+        win.voice_input.setPlainText("Please do it again")
+        win.voice_send_btn.click()
+        wait_until(lambda: win._task_active.is_set() or any("All done" in t for t in tts_calls), 8, "second voice task start")
+        wait_until(lambda: not win._task_active.is_set() and any("All done" in t for t in tts_calls), 15, "success summary still spoken")
+        assert len(failed_lines()) == 1, [w.text() for w in failed_lines()]   # only the first task's line
+    finally:
+        for n, v in orig_local.items():
+            setattr(local_speech, n, v)
+        voice_mod.MicStream = orig_mic
+        agent_mod.capture_screen = orig_capture
+        st.chat_image_error_status = 0
+        st.openai_replies = []
+        close_window(win)
+
+    # ---------- (b) Gemini Live: the error is kept out of the model's context -----------------
+    live = MockLiveServer().start()
+    orig_ws = voice_mod.gemini_ws_url
+    voice_mod.gemini_ws_url = lambda base, key: orig_ws(live.ws_base, key)
+    voice_mod.MicStream = FakeMic
+    agent_mod.capture_screen = lambda max_width=1400: vision.Capture(
+        jpeg=GOOD_JPEG, width=1280, height=720, rect=(0, 0, 1280, 720))
+    FakeMic.instances.clear()
+    detail = "trace-marker-7319"      # provider detail that must never be echoed into the Live session
+    win2, fake2, cfg2 = make_window(
+        mock, provider="gemini", base_url=mock.gemini_base, api_key=GEMINI_KEY, native_gemini=True,
+        model="auto", voice_mode="auto", gemini_voice="Puck", pause_on_mouse=False, max_steps=8,
+    )
+    try:
+        wait_idle(win2)
+        wait_until(lambda: win2._cached_models(), 6, "gemini models fetched")
+        win2.show_page("voice")
+        pump(60)
+        win2.voice_toggle_btn.click()
+        wait_until(lambda: win2.voice.live_connected() and win2._voice_state == "listening", 10, "live connect")
+        pump(100)
+        # The Live system prompt tells the model to never read error details aloud.
+        sys_prompt = live.setups[0]["setup"]["systemInstruction"]["parts"][0]["text"]
+        assert "NEVER read, list or describe the error aloud" in sys_prompt, sys_prompt[-600:]
+
+        # The Live model asks for a desktop task; the agent's first step is rejected by the provider.
+        live.emit_tool_on_text = True
+        live._tool_sent = False
+        live.tool_task = "open notepad and type hello"
+        live.text_replies = ["Sorry, that didn't work."]
+        st.gemini_fail = [(400, f"API key not valid ({detail}). Please pass a valid API key.")]
+        n_ctx = len([c for c in live.client_contents if str(c["turns"][0]["parts"][0].get("text") or "").startswith("[COMPUTER_TASK_RESULT]")])
+        n_started = len([t for t in _infos(win2.voice_feed) if "Voice started a computer task" in t])
+        win2.voice_input.setPlainText("Open Notepad and type hello")
+        win2.voice_send_btn.click()
+        wait_until(lambda: len([t for t in _infos(win2.voice_feed) if "Voice started a computer task" in t]) > n_started, 6, "live tool → task start")
+        assert win2._task_source == "live", win2._task_source
+
+        def live_failed() -> list[InfoLine]:
+            return [w for w in win2.voice_feed.items() if isinstance(w, InfoLine) and w.text().startswith("Task failed:")]
+
+        wait_until(lambda: bool(live_failed()) and not win2._task_active.is_set(), 20, "live task failure shown as text")
+        wake = [str(c["turns"][0]["parts"][0].get("text") or "") for c in live.client_contents
+                if str(c["turns"][0]["parts"][0].get("text") or "").startswith("[COMPUTER_TASK_RESULT]")][n_ctx:]
+        assert len(wake) == 1 and "status=failed" in wake[0] and "steps=1" in wake[0], wake
+        assert detail not in wake[0] and "API key not valid" not in wake[0], f"error details leaked into the Live session: {wake[0]}"
+        assert "already shown to the user as text" in wake[0] and "Do NOT read" in wake[0], wake[0]
+        # The error is shown as text in the Voice feed...
+        lf = live_failed()
+        assert len(lf) == 1 and lf[0]._kind == "error" and detail in lf[0].text(), [(w.text(), w._kind) for w in lf]
+        # ...the Live model only gives its neutral acknowledgement (or stays silent)...
+        wait_until(lambda: any(b.role == "assistant" and b.text() == "Sorry, that didn't work." for b in _bubbles(win2.voice_feed)), 8, "neutral live reply")
+        pump(150)
+        ai_texts = [b.text() for b in _bubbles(win2.voice_feed) if b.role == "assistant"]
+        assert ai_texts[-1] == "Sorry, that didn't work.", ai_texts
+        assert not any(detail in t or "Task failed" in t or "API key" in t for t in ai_texts), ai_texts
+        shot(win2, "voice_live_error_text")
+
+        win2.voice_toggle_btn.click()
+        wait_until(lambda: not win2._voice_online and win2.voice.mode == "off", 6, "live voice stopped")
+    finally:
+        st.gemini_fail = []
+        voice_mod.gemini_ws_url = orig_ws
+        voice_mod.MicStream = orig_mic
+        agent_mod.capture_screen = orig_capture
+        close_window(win2)
+        live.stop()
+
+
 # ----------------------------------------------------------------------------
 # Group 5: silent fallback through the GUI (OpenAI-compatible mock) + hotkey
 # ----------------------------------------------------------------------------
@@ -1487,6 +1640,7 @@ def main() -> int:
         ("typed task flow (OpenAI-compatible)", lambda: test_typed_task_flow(mock)),
         ("Gemini Live voice + tool task", lambda: test_live_voice_flow(mock)),
         ("message typed while Live connects is queued + sent", lambda: test_live_connecting_queues_typed_message(mock)),
+        ("voice task errors shown as text, never spoken", lambda: test_voice_task_error_is_text_only(mock)),
         ("silent voice + hotkey", lambda: test_silent_voice_and_hotkey(mock)),
         ("Live connect failure -> local voice fallback", lambda: test_live_connect_failure_falls_back(mock)),
         ("auto local voice for text-only providers + dropdown", lambda: test_local_voice_auto(mock)),
