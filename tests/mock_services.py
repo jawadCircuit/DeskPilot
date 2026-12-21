@@ -44,6 +44,7 @@ class MockState:
         self.chat_status = 200
         self.chat_error: dict[str, Any] | None = None
         self.chat_reject_json_mode = False
+        self.chat_reject_reasoning = False   # 400 when reasoning_effort is sent
         self.require_key = True
         # Gemini generateContent fault injection
         self.gemini_fail: list[tuple[int, str]] = []   # queued (status, message) errors returned before success
@@ -130,6 +131,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._record(raw, js if js is not None else {"_raw_len": len(raw)})
             if st.require_key and self.headers.get("Authorization") != f"Bearer {OPENAI_KEY}":
                 self._json(401, {"error": {"message": "Incorrect API key provided: sk-***", "type": "invalid_request_error"}})
+                return
+            if st.chat_reject_reasoning and isinstance(js, dict) and "reasoning_effort" in js:
+                self._json(400, {"error": {"message": "Unsupported parameter: 'reasoning_effort' is not supported with this model."}})
                 return
             if st.chat_reject_json_mode and isinstance(js, dict) and "response_format" in js:
                 st.chat_reject_json_mode = False

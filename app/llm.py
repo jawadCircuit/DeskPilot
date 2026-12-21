@@ -611,15 +611,33 @@ class LLMClient:
             body["response_format"] = {"type": "json_object"}
         if max_tokens:
             body["max_tokens"] = int(max_tokens)
-        try:
-            data = self._openai_chat(body, timeout)
-        except LLMError as exc:
-            low = str(exc).lower()
-            if exc.status == 400 and json_mode and ("response_format" in low or "json" in low or "unsupported" in low):
-                body.pop("response_format", None)
+        # Reasoning models (e.g. free "thinking" models on gateways) otherwise spend the whole
+        # output budget thinking - slow voice turns, or finish_reason=length with no answer at
+        # all. Ask them to answer directly; endpoints/models that reject the field get a
+        # transparent retry without it (and we remember, so later calls skip it), same as
+        # response_format below.
+        if not getattr(self, "_no_reasoning_effort", False):
+            body["reasoning_effort"] = "none"
+        data: dict[str, Any] | None = None
+        for _ in range(3):
+            try:
                 data = self._openai_chat(body, timeout)
-            else:
+                break
+            except LLMError as exc:
+                low = str(exc).lower()
+                if exc.status != 400:
+                    raise
+                generic = any(k in low for k in ("unsupported", "not supported", "unknown", "unrecognized", "extra"))
+                if "reasoning_effort" in body and ("reasoning" in low or "effort" in low or generic):
+                    body.pop("reasoning_effort")
+                    self._no_reasoning_effort = True
+                    continue
+                if "response_format" in body and ("response_format" in low or "json" in low or generic):
+                    body.pop("response_format")
+                    continue
                 raise
+        if data is None:
+            raise LLMError("The provider rejected the request.")
         return _openai_text_from_response(data)
 
     # -- model listing -------------------------------------------------------
@@ -788,7 +806,7 @@ def _openai_text_from_response(data: dict[str, Any]) -> str:
     if not text:
         finish = str(ch.get("finish_reason") or "")
         if finish == "length":
-            raise LLMError("The model hit its output limit before answering. Try a shorter instruction.")
+            raise LLMError("The model hit its output limit before answering (thinking/reasoning models can spend it all before replying). Try another model or a shorter instruction.")
         if finish == "content_filter":
             raise LLMError("The provider's content filter blocked the answer.")
         # Some reasoning models only return reasoning text.

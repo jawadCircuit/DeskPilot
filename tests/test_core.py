@@ -76,6 +76,22 @@ def test_openai_client(mock: MockHTTPServer):
     assert user[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
     assert base64.b64decode(user[1]["image_url"]["url"].split(",", 1)[1]) == FAKE_JPEG
     assert body["response_format"] == {"type": "json_object"} and body["max_tokens"] == 100
+    # Reasoning/thinking models are asked to answer directly (no hidden thinking budget burn).
+    assert body["reasoning_effort"] == "none", body
+
+    # Providers that reject reasoning_effort: retry without it once, then remember.
+    client2 = llm.LLMClient({**cfg, "model": resolved["agent"]})
+    st.chat_reject_reasoning = True
+    st.openai_replies = ["direct answer ok"]
+    n0 = len(mock.find("/chat/completions"))
+    out = client2.complete([llm.Turn("user", "hi")])
+    assert out == "direct answer ok", out
+    reqs = mock.find("/chat/completions")
+    assert len(reqs) == n0 + 2 and "reasoning_effort" in reqs[-2]["body"] and "reasoning_effort" not in reqs[-1]["body"]
+    st.openai_replies = ["second ok"]
+    assert client2.complete([llm.Turn("user", "hi again")]) == "second ok"
+    assert len(mock.find("/chat/completions")) == n0 + 3 and "reasoning_effort" not in mock.find("/chat/completions")[-1]["body"]
+    st.chat_reject_reasoning = False
 
     # Providers that reject response_format: must retry transparently.
     st.chat_reject_json_mode = True
