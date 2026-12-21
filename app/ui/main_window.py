@@ -44,6 +44,7 @@ EXAMPLE_TASKS = (
     "Search for Paint in Start",
     "Turn the volume down",
 )
+_MODEL_SEARCH_MIN = 8      # show the search box when a provider lists more models than this
 _NON_CHAT_TOKENS = ("embedding", "tts", "transcribe", "whisper", "dall-e", "moderation", "rerank", "image", "imagen",
                     "veo", "aqa", "learnlm", "live", "native-audio", "guard")
 _LIVE_TOKENS = ("live", "native-audio")
@@ -538,6 +539,9 @@ class MainWindow(QMainWindow):
 
     # ---- settings page -----------------------------------------------------------
     def _build_settings_page(self) -> QWidget:
+        # Each model picker gets a small search box (shown when the provider lists many models).
+        self._model_searches: dict[Combo, QLineEdit] = {}
+        self._model_items: dict[Combo, list[tuple[str, str]]] = {}
         page = QWidget()
         outer = vbox(page, (0, 0, 0, 0), 0)
         scroll = QScrollArea()
@@ -650,6 +654,9 @@ class MainWindow(QMainWindow):
             cell = QWidget()
             cv = vbox(cell, (0, 0, 0, 0), 4)
             cv.addWidget(label(title, "fieldLabel"))
+            search = self._model_searches.get(combo)
+            if search is not None:
+                cv.addWidget(search)
             cv.addWidget(combo)
             cv.addWidget(label(hint, "fieldHint"))
             gl.addWidget(cell, i // 2, i % 2)
@@ -729,6 +736,16 @@ class MainWindow(QMainWindow):
     def _make_model_combo(self, key: str) -> Combo:
         c = Combo()
         c.currentIndexChanged.connect(lambda _i, k=key, cb=c: self._on_model_picked(k, cb))
+        search = QLineEdit()
+        search.setPlaceholderText("Search models…")
+        search.setClearButtonEnabled(True)
+        search.setMinimumHeight(34)
+        search.setAccessibleName("Search models")
+        search.textChanged.connect(lambda _t, cb=c: self._fill_model_combo(cb))
+        search.returnPressed.connect(lambda cb=c: self._pick_first_model_match(cb))
+        search.setVisible(False)
+        self._model_searches[c] = search
+        self._model_items[c] = []
         return c
 
     def _build_shortcuts(self) -> None:
@@ -883,21 +900,66 @@ class MainWindow(QMainWindow):
         )
         with self._quiet():
             for combo, key, items, auto_label in specs:
-                combo.clear()
-                combo.addItem(auto_label, "auto")
-                seen = {"auto"}
                 cur = str(c.get(key) or "auto").strip() or "auto"
                 if cur != "auto" and cur not in items:
                     items = [cur] + list(items)
+                rows: list[tuple[str, str]] = [(auto_label, "auto")]
+                seen = {"auto"}
                 for m in items:
                     if m in seen:
                         continue
                     seen.add(m)
-                    combo.addItem(m, m)
-                combo.setCurrentIndex(max(0, combo.findData(cur)))
+                    rows.append((m, m))
+                self._model_items[combo] = rows
+                search = self._model_searches.get(combo)
+                if search is not None:
+                    search.blockSignals(True)
+                    search.clear()
+                    search.blockSignals(False)
+                    # A search box only helps when the provider lists more than a handful of models.
+                    search.setVisible(len(rows) - 1 > _MODEL_SEARCH_MIN)
+                self._fill_model_combo(combo, cur, "")
                 combo.setEnabled(True)
             self.live_combo.setEnabled(native)
         self._update_models_note()
+
+    def _fill_model_combo(self, combo: Combo, cur: str | None = None, query: str | None = None) -> None:
+        """Rebuild one model picker from its full list, filtered by the text in its search box."""
+        full = self._model_items.get(combo) or []
+        search = self._model_searches.get(combo)
+        if query is None:
+            query = search.text().strip().lower() if search is not None else ""
+        if cur is None:
+            cur = str(combo.currentData() or "auto")
+        rows: list[tuple[str, str | None]] = [full[0] if full else ("Auto", "auto")]
+        matched: list[tuple[str, str]] = []
+        for label, data in full[1:]:
+            if data == cur:
+                rows.append((label, data))       # keep the saved/current choice visible
+            elif not query or query in label.lower():
+                matched.append((label, data))
+        rows.extend(matched)
+        if query and not matched:
+            rows.append(("No models match the search — clear it to see all", None))
+        with self._quiet():
+            combo.clear()
+            for row_label, row_data in rows:
+                combo.addItem(row_label, row_data)
+            idx = combo.findData(cur)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+
+    def _pick_first_model_match(self, combo: Combo) -> None:
+        """Enter in the search box jumps to the first model whose name matches."""
+        search = self._model_searches.get(combo)
+        q = search.text().strip().lower() if search is not None else ""
+        if not q:
+            return
+        full = self._model_items.get(combo) or []
+        matches = [data for label, data in full[1:] if q in label.lower()]
+        if matches:
+            idx = combo.findData(matches[0])
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
 
     def _resolved_summary(self) -> dict[str, str]:
         c = self.cfg.as_dict()
@@ -1077,7 +1139,13 @@ class MainWindow(QMainWindow):
     def _on_model_picked(self, key: str, combo: Combo) -> None:
         if self._loading:
             return
-        val = str(combo.currentData() or "auto")
+        data = combo.currentData()
+        if data is None:
+            # Placeholder row ("no models match"): put the real selection back.
+            with self._quiet():
+                combo.setCurrentIndex(max(0, combo.findData(str(self.cfg.get(key) or "auto"))))
+            return
+        val = str(data or "auto")
         if val == str(self.cfg.get(key) or "auto"):
             return
         self.cfg.set(key, val)

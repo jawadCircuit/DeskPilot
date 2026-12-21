@@ -422,6 +422,60 @@ def test_settings_and_models(mock: MockHTTPServer) -> None:
         pump(40)
         assert "rejected the API key" in win.conn_status.text(), win.conn_status.text()
         assert win._resolved_summary()["agent"] == "gpt-4o"  # cache unchanged
+
+        # Model search: a provider listing many models gets a search box that filters the picker.
+        edit = win._model_searches[win.model_combo]
+        assert not edit.isVisible(), "a short model list needs no search box"
+        saved_cache, saved_model = win.cfg.get("models_cache"), win.cfg.get("model")
+        many = ["gpt-4o", "gpt-4o-mini", "meta/llama-3.3-70b:free", "nvidia/nemotron-3.5-lightning:free",
+                "mistral/voxtral-small:free", "qwen/qwen3-vl-30b:free", "google/gemma-3-27b:free",
+                "deepseek/deepseek-r1:free", "openai/gpt-oss-20b:free", "microsoft/phi-4:free", "z-ai/glm-4.5:free"]
+        win.cfg.set("models_cache", many)
+        win.cfg.set("model", "gpt-4o")
+        win._refresh_model_combos()
+        pump(40)
+        assert edit.isVisible() and win.model_combo.count() == 12, win.model_combo.count()
+        assert edit.placeholderText().startswith("Search models")
+
+        # No match: Auto + the saved choice stay visible, a placeholder explains, nothing is saved.
+        edit.setText("zzz-nothing")
+        pump(30)
+        opts = [win.model_combo.itemData(i) for i in range(win.model_combo.count())]
+        assert opts[0] == "auto" and "gpt-4o" in opts and None in opts, opts
+        win.model_combo.setCurrentIndex(opts.index(None))
+        pump(30)
+        assert win.cfg.get("model") == "gpt-4o" and win.model_combo.currentData() == "gpt-4o", win.cfg.get("model")
+
+        # Typing filters by name; Enter picks the first match; picking from the list persists.
+        edit.setText("nemotron")
+        pump(30)
+        opts = [win.model_combo.itemData(i) for i in range(win.model_combo.count())]
+        assert opts == ["auto", "gpt-4o", "nvidia/nemotron-3.5-lightning:free"], opts
+        edit.returnPressed.emit()
+        pump(40)
+        assert win.cfg.get("model") == "nvidia/nemotron-3.5-lightning:free", win.cfg.get("model")
+        assert "nemotron-3.5-lightning" in win.models_note.text(), win.models_note.text()
+        edit.setText(":FREE")  # case-insensitive substring; the saved choice is not duplicated
+        pump(30)
+        opts = [win.model_combo.itemData(i) for i in range(win.model_combo.count())]
+        assert len(opts) == len(set(opts)) and opts[1] == "nvidia/nemotron-3.5-lightning:free", opts
+        assert "qwen/qwen3-vl-30b:free" in opts and "gpt-4o" not in opts and None not in opts, opts
+        win.model_combo.setCurrentIndex(win.model_combo.findData("qwen/qwen3-vl-30b:free"))
+        pump(40)
+        assert win.cfg.get("model") == "qwen/qwen3-vl-30b:free", win.cfg.get("model")
+
+        # Clearing the search shows the full list again with the choice kept.
+        edit.clear()
+        pump(30)
+        assert win.model_combo.count() == 12 and win.model_combo.currentData() == "qwen/qwen3-vl-30b:free"
+        shot(win, "settings_model_search")
+
+        # Restore the original cache for anything later.
+        win.cfg.set("models_cache", saved_cache)
+        win.cfg.set("model", saved_model)
+        win._refresh_model_combos()
+        pump(40)
+        assert not edit.isVisible() and edit.text() == ""
     finally:
         close_window(win)
 
