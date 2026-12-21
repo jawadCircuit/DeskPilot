@@ -93,6 +93,20 @@ def test_openai_client(mock: MockHTTPServer):
     assert len(mock.find("/chat/completions")) == n0 + 3 and "reasoning_effort" not in mock.find("/chat/completions")[-1]["body"]
     st.chat_reject_reasoning = False
 
+    # A text-only model that just answers "400 Bad Request" for screenshots: explain the cause
+    # (no pointless retries), while text-only calls keep working.
+    st.chat_reject_images = True
+    n0 = len(mock.find("/chat/completions"))
+    try:
+        client.complete([llm.Turn("user", "look", [FAKE_JPEG])])
+        raise AssertionError("expected LLMError")
+    except llm.LLMError as exc:
+        assert exc.status == 400 and "vision-capable" in exc.message and "Settings" in exc.message, exc.message
+    assert len(mock.find("/chat/completions")) == n0 + 1, "an image 400 must not be retried blindly"
+    st.openai_replies = ["text still fine"]
+    assert client.complete([llm.Turn("user", "no image here")]) == "text still fine"
+    st.chat_reject_images = False
+
     # Providers that reject response_format: must retry transparently.
     st.chat_reject_json_mode = True
     st.openai_replies = ["plain fallback ok"]

@@ -618,6 +618,7 @@ class LLMClient:
         # response_format below.
         if not getattr(self, "_no_reasoning_effort", False):
             body["reasoning_effort"] = "none"
+        has_images = any(t.images for t in turns if t.role == "user")
         data: dict[str, Any] | None = None
         for _ in range(3):
             try:
@@ -625,9 +626,16 @@ class LLMClient:
                 break
             except LLMError as exc:
                 low = str(exc).lower()
+                # Many text-only models just answer "400 Bad Request" (or 422) when a screenshot
+                # is attached: nothing about reasoning/JSON/fields to retry - explain the real cause.
+                about_images = any(k in low for k in ("image", "vision", "modal", "screenshot", "multi"))
+                if has_images and exc.status in (400, 422) and not about_images:
+                    hint = (" The selected model may be text-only - computer tasks send screenshots and need a vision-capable "
+                            "model. Pick one under Settings > Models (e.g. a name containing 'vl' or 'vision').")
+                    raise LLMError((exc.message or f"Provider error (HTTP {exc.status}).") + hint, status=exc.status, code=exc.code)
                 if exc.status != 400:
                     raise
-                generic = any(k in low for k in ("unsupported", "not supported", "unknown", "unrecognized", "extra"))
+                generic = any(k in low for k in ("unsupported", "not supported", "unknown", "unrecognized", "extra")) and not about_images
                 if "reasoning_effort" in body and ("reasoning" in low or "effort" in low or generic):
                     body.pop("reasoning_effort")
                     self._no_reasoning_effort = True
