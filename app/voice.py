@@ -1226,6 +1226,12 @@ class LiveSession:
                 self._mute_ack_until = now + POST_TOOL_ACK_MUTE_S
 
 
+def _is_local_base(base_url: str) -> bool:
+    """True for a server on this PC (Ollama, LM Studio, local mocks) that may need no API key."""
+    base = (base_url or "").lower()
+    return "localhost" in base or "127.0.0.1" in base or "[::1]" in base
+
+
 # ----------------------------------------------------------------------------
 # Silent fallback voice (works with any API key)
 # ----------------------------------------------------------------------------
@@ -1318,7 +1324,9 @@ class SilentVoice:
         if self._running:
             return
         if self.engine == "local":
-            if not self.client.native and not self.client.api_key:
+            # Local voice only needs the chat model: a key for cloud providers, nothing for a
+            # keyless server on this PC (Ollama, LM Studio).
+            if not self.client.native and not self.client.api_key and not _is_local_base(self.client.base_url):
                 self.emit("error", {"message": "Local voice needs an API key for the chat model. Add one in Settings."})
                 return
         elif not self.client.native and not self.client.api_key:
@@ -1720,26 +1728,28 @@ class VoiceManager:
             return "off"
         key = str(cfg.get("api_key") or "").strip()
         base = str(cfg.get("base_url") or "")
-        local_base = "localhost" in base or "127.0.0.1" in base
-        has_key = bool(key)
+        local_base = _is_local_base(base)
+        # The chat model is usable with an API key, or with no key at all on a local server
+        # such as Ollama / LM Studio. On-device speech itself never needs a key.
+        can_chat = bool(key) or local_base
         # Native Live needs a key (a local Gemini-compatible test server is allowed without one).
-        native_ok = bool(cfg.get("native_gemini")) and bool(key or local_base) and looks_like_gemini(key, base)
+        native_ok = bool(cfg.get("native_gemini")) and can_chat and looks_like_gemini(key, base)
         local_ok = local_speech.local_available()
         if pref == "silent":
             return "silent"
         if pref == "local":
-            # On-device speech only replaces STT/TTS; a key is still needed for the chat model.
-            return "local" if (local_ok and has_key) else "off"
+            # On-device speech only replaces STT/TTS; the chat model still has to be reachable.
+            return "local" if (local_ok and can_chat) else "off"
         if pref == "live":
             if native_ok:
                 return "live"
-            return "local" if (local_ok and has_key) else "silent"
+            return "local" if (local_ok and can_chat) else "silent"
         # auto: native real-time voice wins (never slowed down); otherwise prefer the free
         # on-device speech layer and only fall back to the provider's paid speech endpoints
         # when it isn't available in this build.
         if native_ok:
             return "live"
-        if has_key:
+        if can_chat:
             return "local" if local_ok else "silent"
         return "off"
 
@@ -1770,7 +1780,7 @@ class VoiceManager:
         pref = str(cfg.get("voice_mode") or "auto").lower()
         if pref == "local" and not local_speech.local_available():
             return "off", "Local voice isn't available in this build - pick another engine in Settings"
-        if not str(cfg.get("api_key") or "").strip() and pref != "off":
+        if not str(cfg.get("api_key") or "").strip() and not _is_local_base(str(cfg.get("base_url") or "")) and pref != "off":
             return "off", "Add an API key in Settings to enable voice"
         return "off", "Voice is off"
 

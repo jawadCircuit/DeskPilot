@@ -963,8 +963,21 @@ def test_voice_manager_selection(mock: MockHTTPServer, monkeypatch):
     assert vm.preferred_mode_for({**g, "voice_mode": "silent"}) == "silent"
     assert vm.preferred_mode_for({**g, "voice_mode": "local"}) == "local"
     assert vm.preferred_mode_for({**g, "voice_mode": "off"}) == "off"
-    assert vm.preferred_mode_for({**g, "api_key": ""}) == "off"
-    assert vm.preferred_mode_for({**g, "voice_mode": "local", "api_key": ""}) == "off"
+    # A cloud provider / cloud Gemini with no key stays off (the mock server lives on
+    # localhost, so use a cloud-looking base URL to mean "cloud provider" here).
+    g_cloud = {**g, "api_key": "", "base_url": "https://generativelanguage.googleapis.com/v1beta"}
+    assert vm.preferred_mode_for(g_cloud) == "off"
+    assert vm.preferred_mode_for({**g_cloud, "voice_mode": "local"}) == "off"
+    assert vm.preferred_mode_for({**oa, "api_key": "", "base_url": "https://api.openai.com/v1"}) == "off"
+    # Keyless local servers (Ollama / LM Studio) get the free on-device voice too: only the
+    # chat model is needed and a server on this PC needs no key.
+    oll = {**oa, "provider": "ollama", "base_url": "http://localhost:11434/v1", "api_key": ""}
+    assert vm.preferred_mode_for(oll) == "local"
+    assert vm.preferred_mode_for({**oll, "voice_mode": "local"}) == "local"
+    assert vm.preferred_mode_for({**oll, "voice_mode": "live"}) == "local"
+    assert vm.preferred_mode_for({**oll, "voice_mode": "silent"}) == "silent"
+    mode, text = vm.describe(oll)
+    assert mode == "local" and "on-device" in text.lower(), text
 
     # Text-only providers automatically get the free local speech layer...
     assert vm.preferred_mode_for(oa) == "local", "auto must pick on-device speech for text-only providers"
@@ -972,7 +985,6 @@ def test_voice_manager_selection(mock: MockHTTPServer, monkeypatch):
     # ...while the cloud silent engine stays available as an explicit choice.
     assert vm.preferred_mode_for({**oa, "voice_mode": "silent"}) == "silent"
     assert vm.preferred_mode_for({**oa, "voice_mode": "live"}) == "local"
-    assert vm.preferred_mode_for({**oa, "api_key": ""}) == "off"
     mode, text = vm.describe(oa)
     assert mode == "local" and "on-device" in text.lower() and "zira" in text.lower(), text
     mode, text = vm.describe({**oa, "voice_mode": "silent"})
@@ -1079,6 +1091,28 @@ def test_local_voice_engine(mock: MockHTTPServer, monkeypatch):
     sv._process(wav)
     assert fake_synth.calls == first, "local TTS must not be retried after being disabled"
     assert len(mock.find("/audio/speech")) + len(mock.find("/audio/transcriptions")) == n_cloud
+
+    # Keyless local chat model (Ollama / LM Studio): local voice starts without any API key.
+    monkeypatch.setattr(voice, "MicStream", FakeMic)
+    oll_cfg = {**cfg, "provider": "ollama", "base_url": "http://localhost:11434/v1", "api_key": ""}
+    sv_oll = SilentVoice(oll_cfg, lambda e, d: events.append((e, d)), DummyPlayer(), DummyClip(),
+                         task_running=lambda: False, on_stop=lambda: None, on_task=lambda t: None,
+                         speak_enabled=lambda: True, engine="local")
+    events.clear()
+    sv_oll.start()
+    try:
+        assert sv_oll._running, "local voice must start with a keyless local chat model"
+        assert not any(e == "error" for e, d in events), events
+    finally:
+        sv_oll.stop()
+    # A cloud provider still needs its key for local voice.
+    cloud_cfg = {**cfg, "base_url": "https://api.openai.com/v1", "api_key": ""}
+    sv_cloud = SilentVoice(cloud_cfg, lambda e, d: events.append((e, d)), DummyPlayer(), DummyClip(),
+                           task_running=lambda: False, on_stop=lambda: None, on_task=lambda t: None,
+                           speak_enabled=lambda: True, engine="local")
+    events.clear()
+    sv_cloud.start()
+    assert not sv_cloud._running and any(e == "error" and "API key" in d["message"] for e, d in events), events
 
     # The real module's WAV reader rejects junk cleanly instead of raising something odd
     try:
