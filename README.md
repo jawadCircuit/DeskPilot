@@ -18,18 +18,11 @@
 
 ![DeskPilot Control page in dark theme](docs/screenshots/control_empty.png)
 
-## Watch the 100-second explainer film
+## Product film
 
-[![Animated preview of the DeskPilot film — the opening, the plan, Notepad typing a poem, the JSON step, the voice report, the control panel and the launch](docs/media/film-preview.gif)](https://github.com/jawadCircuit/DeskPilot/releases/download/v1.0.0/DeskPilot-Film-1080p-HQ.mp4)
+![Animated preview of the DeskPilot film — the opening, the plan, Notepad typing a poem, the JSON step, the voice report, the control panel and the launch](docs/media/film-preview.gif)
 
-A 100-second, 1920×1080 product film with an original soundtrack — rendered entirely from code with PySide6 and numpy. The GIF above is a 14-second fly-through of all eight scenes; here is the whole thing:
-
-| ▶ Watch the film | Quality | Size |
-| --- | --- | --- |
-| **[Web MP4 (H.264, 1080p)](https://github.com/jawadCircuit/DeskPilot/raw/main/docs/media/DeskPilot-Film-1080p.mp4)** | crisp encode, lives in this repo | 8 MB |
-| **[HQ cut (H.264, 1080p)](https://github.com/jawadCircuit/DeskPilot/releases/download/v1.0.0/DeskPilot-Film-1080p-HQ.mp4)** | higher bitrate, attached to the v1.0.0 release | 18 MB |
-
-*(GitHub can't stream committed `.mp4` files inline, so the buttons download the film — open the downloaded file in any video player.)* A 3×3 storyboard overview is also available as **[film-poster.jpg](docs/media/film-poster.jpg)**.
+*A preview of the DeskPilot film: a 100-second, 1920×1080 short produced entirely in code with PySide6 and numpy, including its original soundtrack. The preview above tours all eight scenes.*
 
 ## Why DeskPilot?
 
@@ -150,7 +143,7 @@ tools/
 assets/            icon.ico, icon.png
 packaging/         Windows version info for the exe
 docs/
-  media/           the 100-second explainer film (1080p MP4), an animated GIF preview, the storyboard poster
+  media/           animated preview of the DeskPilot product film
   screenshots/     curated UI screenshots used in this README
 ```
 
@@ -186,7 +179,7 @@ Built and tested on Windows 11 with Python 3.14.
 
 ## The film
 
-The explainer in [`docs/media/`](docs/media/) is a 100-second, 1920×1080, 30 fps film (H.264 + AAC, 96 BPM original soundtrack) rendered entirely from code — every frame painted with PySide6 `QPainter` and piped to ffmpeg, the music synthesized in numpy and cue-locked to the scene cuts. The storyboard walks through one real-feeling workflow: ask → see → move → think → work → yours → control → close. In this repo: the 8 MB web MP4 (`docs/media/DeskPilot-Film-1080p.mp4`), a 4 MB animated GIF preview (`docs/media/film-preview.gif`) and the storyboard poster (`docs/media/film-poster.jpg`). The 18 MB high-bitrate cut and the `DeskPilot.exe` app live on the [v1.0.0 release](https://github.com/jawadCircuit/DeskPilot/releases/tag/v1.0.0). GitHub's file viewer doesn't stream video inline, so the README plays the GIF preview and links straight to the MP4 downloads.
+The DeskPilot film is a 100-second, 1920×1080 short rendered entirely from code: every frame is painted with PySide6 `QPainter` and piped to ffmpeg, and the score is synthesized in numpy and locked to the scene cuts at 96 BPM. It follows one continuous workflow through eight scenes — ask, see, move, think, work, yours, control and close. The animated preview above is included in this repository under [`docs/media/`](docs/media/).
 
 ## Requirements
 
