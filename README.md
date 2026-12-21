@@ -22,7 +22,9 @@
 
 [![Watch the DeskPilot film — 9-scene storyboard overview](docs/media/film-poster.jpg)](docs/media/DeskPilot-Film-1080p.mp4)
 
-A 100-second, 1920×1080 product film with an original soundtrack — rendered entirely from code with PySide6 and numpy. **[▶ Watch the film](docs/media/DeskPilot-Film-1080p.mp4)** (18 MB MP4, plays right in the browser).
+A 100-second, 1920×1080 product film with an original soundtrack — rendered entirely from code with PySide6 and numpy. **[▶ Watch the film](docs/media/DeskPilot-Film-1080p.mp4)** (8 MB MP4 — plays right here on GitHub, or hit *View raw* / download it).
+
+Prefer maximum quality? Grab the higher-bitrate **[1080p HQ cut (18 MB)](https://github.com/jawadCircuit/DeskPilot/releases/download/v1.0.0/DeskPilot-Film-1080p-HQ.mp4)** from the v1.0.0 release.
 
 ## Why DeskPilot?
 
@@ -179,7 +181,7 @@ Built and tested on Windows 11 with Python 3.14.
 
 ## The film
 
-The explainer in [`docs/media/`](docs/media/) is a 100-second, 1920×1080, 30 fps film (H.264 + AAC, 96 BPM original soundtrack) rendered entirely from code — every frame painted with PySide6 `QPainter` and piped to ffmpeg, the music synthesized in numpy and cue-locked to the scene cuts. The storyboard walks through one real-feeling workflow: ask → see → move → think → work → yours → control → close.
+The explainer in [`docs/media/`](docs/media/) is a 100-second, 1920×1080, 30 fps film (H.264 + AAC, 96 BPM original soundtrack) rendered entirely from code — every frame painted with PySide6 `QPainter` and piped to ffmpeg, the music synthesized in numpy and cue-locked to the scene cuts. The storyboard walks through one real-feeling workflow: ask → see → move → think → work → yours → control → close. The copy in the repo is an 8 MB web encode so GitHub can preview it inline; the 18 MB high-bitrate cut (plus the `DeskPilot.exe` app) lives on the [v1.0.0 release](https://github.com/jawadCircuit/DeskPilot/releases/tag/v1.0.0).
 
 ## Requirements
 
