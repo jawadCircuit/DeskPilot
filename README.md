@@ -22,8 +22,6 @@
 
 ![Animated preview of the DeskPilot film — the opening, the plan, Notepad typing a poem, the JSON step, the voice report, the control panel and the launch](docs/media/film-preview.gif)
 
-*A preview of the DeskPilot film: a 100-second, 1920×1080 short produced entirely in code with PySide6 and numpy, including its original soundtrack. The preview above tours all eight scenes.*
-
 ## Why DeskPilot?
 
 - **Open and yours.** MIT-licensed source, your own API key, your own settings. Swap providers whenever you like — no lock-in.
@@ -45,7 +43,6 @@
 </tr>
 </table>
 
-*(Screenshots are generated offscreen by the GUI test suite against local mock providers — the API key is always shown only as dots.)*
 
 ## Quick start
 
@@ -176,10 +173,6 @@ Built and tested on Windows 11 with Python 3.14.
 - Core and GUI behaviour is verified against **local mock servers** that imitate the OpenAI-compatible, native Gemini REST and Gemini Live WebSocket protocols. **No real provider API key was used**, so live behaviour against real Gemini/OpenAI services (real model names, Live audio quality, real speech voices) has not been exercised here. If a provider's real API differs, model auto-picks can be overridden in Settings.
 - `dist\DeskPilot.exe --self-test` passes in the frozen build.
 - The UI screenshots in `docs/screenshots/` are rendered by the GUI test suite against the mock providers, so what you see is the real app styling — and no real key can appear in them.
-
-## The film
-
-The DeskPilot film is a 100-second, 1920×1080 short rendered entirely from code: every frame is painted with PySide6 `QPainter` and piped to ffmpeg, and the score is synthesized in numpy and locked to the scene cuts at 96 BPM. It follows one continuous workflow through eight scenes — ask, see, move, think, work, yours, control and close. The animated preview above is included in this repository under [`docs/media/`](docs/media/).
 
 ## Requirements
 
