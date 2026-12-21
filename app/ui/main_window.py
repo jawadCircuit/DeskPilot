@@ -33,9 +33,10 @@ from .widgets import (
 
 PAGES = ("control", "voice", "settings", "help")
 ENGINE_CHOICES = (
-    ("Auto — Gemini Live, else silent", "auto"),
+    ("Auto — Gemini Live, else local voice", "auto"),
     ("Gemini Live — real-time voice", "live"),
-    ("Silent fallback — speech in, reply out", "silent"),
+    ("Local voice — on-device speech, free", "local"),
+    ("Silent fallback — cloud speech via provider", "silent"),
     ("Off", "off"),
 )
 EXAMPLE_TASKS = (
@@ -410,7 +411,7 @@ class MainWindow(QMainWindow):
     def _build_voice_page(self) -> QWidget:
         page = QWidget()
         v = vbox(page, (0, 0, 0, 0), 14)
-        header = PageHeader("Voice", "Talk to DeskPilot. Gemini Live gives you real-time speech; every other setup falls back to the silent engine automatically.")
+        header = PageHeader("Voice", "Talk to DeskPilot. Gemini Live gives you real-time speech; every other setup uses free on-device speech automatically, so plain text models can talk too.")
         v.addWidget(header)
 
         body = QWidget()
@@ -643,7 +644,7 @@ class MainWindow(QMainWindow):
         for i, (title, hint, combo) in enumerate((
             ("Agent model", "Sees screenshots and decides the next step", self.model_combo),
             ("Live voice model", "Gemini Live only", self.live_combo),
-            ("Speech-to-text", "Used by the silent fallback", self.stt_combo),
+            ("Speech-to-text", "Used by the Silent fallback (cloud speech)", self.stt_combo),
             ("Text-to-speech", "Speaks replies when available", self.tts_combo),
         )):
             cell = QWidget()
@@ -1341,7 +1342,7 @@ class MainWindow(QMainWindow):
         if native:
             self.voices_note.setText("Gemini voices are used by Gemini Live and by native Gemini speech.")
         else:
-            self.voices_note.setText("These voices are used by your provider's text-to-speech endpoint. If it has none, replies stay in text.")
+            self.voices_note.setText("Used when the Silent fallback speaks through your provider. Local voice uses your Windows speech voices instead (nothing is sent to the provider).")
 
     def _on_voice_picked(self, row: int) -> None:
         if self._loading or row < 0:
@@ -1366,7 +1367,7 @@ class MainWindow(QMainWindow):
             # While running, describe the engine that is actually active (e.g. after an automatic
             # fallback from Gemini Live to the silent engine), not just the stored preference.
             active = self._voice_mode if self._voice_online else ""
-            if active in ("live", "silent") and mode != active:
+            if active in ("live", "silent", "local") and mode != active:
                 mode, text = self.voice.describe({**cfgd, "voice_mode": active})
         except Exception as exc:  # pragma: no cover - defensive
             mode, text = "off", f"Voice unavailable: {exc}"
@@ -1386,13 +1387,13 @@ class MainWindow(QMainWindow):
             elif self._voice_state in ("thinking", "transcribing"):
                 self.control_voice_pill.set_state("voice", "Thinking")
             else:
-                self.control_voice_pill.set_state("voice", "Listening" if self._voice_mode == "silent" else "Live")
+                self.control_voice_pill.set_state("voice", "Listening" if self._voice_mode in ("silent", "local") else "Live")
         elif mode == "off":
             self.control_voice_pill.set_state("idle", "Off")
         else:
             self.control_voice_pill.set_state("ok", "Ready")
-        silent_pref = self.voice.preferred_mode_for(self.cfg.as_dict()) == "silent"
-        self.listen_btn.setEnabled(bool(silent_pref and self._voice_online))
+        mic_pref = self.voice.preferred_mode_for(self.cfg.as_dict()) in ("silent", "local")
+        self.listen_btn.setEnabled(bool(mic_pref and self._voice_online))
 
     def _sync_voice_ui(self) -> None:
         st = self._voice_state if self._voice_online else "off"
@@ -1421,6 +1422,9 @@ class MainWindow(QMainWindow):
             if mode == "live":
                 title = "Listening — live"
                 sub = f"Gemini Live{f' · {live_model}' if live_model else ''} · voice {voice_name}. Speak naturally, or type below."
+            elif mode == "local":
+                title = "Listening"
+                sub = "Local voice · on-device speech. Speak whenever you like, or press Listen once to push-to-talk."
             else:
                 title = "Listening"
                 sub = f"Silent fallback · {voice_name}. Speak whenever you like, or press Listen once to push-to-talk."
@@ -1548,7 +1552,7 @@ class MainWindow(QMainWindow):
             self._listen_once_if_silent()
 
     def _listen_once_if_silent(self) -> None:
-        if self._voice_online and self._voice_mode == "silent":
+        if self._voice_online and self._voice_mode in ("silent", "local"):
             self.voice.listen_once()
 
     def _on_engine_changed(self, _idx: int) -> None:
@@ -1608,13 +1612,14 @@ class MainWindow(QMainWindow):
                 self._user_live_bubble = None
                 if str(d.get("reason") or "") == "connect_failed":
                     self._voice_line(
-                        "Couldn't reach Gemini Live. Use the Silent fallback engine, or check your key and connection in Settings.",
+                        "Couldn't reach Gemini Live. Use the Local voice or Silent fallback engine, or check your key and connection in Settings.",
                         "warn",
                     )
             else:
                 self._voice_online = True
                 self._voice_state = st
-                self._voice_mode = mode if mode in ("live", "silent") else (self._voice_mode if self._voice_mode in ("live", "silent") else "silent")
+                modes = ("live", "silent", "local")
+                self._voice_mode = mode if mode in modes else (self._voice_mode if self._voice_mode in modes else "silent")
             self._sync_voice_ui()
         elif name == "user_text":
             text = str(d.get("text") or "")
@@ -1648,7 +1653,7 @@ class MainWindow(QMainWindow):
             text = str(d.get("text") or "").strip()
             meta = "DeskPilot · live" if self._voice_mode == "live" else "DeskPilot"
             if d.get("ack"):
-                meta = f"DeskPilot · {self._voice_mode}" if self._voice_mode in ("live", "silent") else "DeskPilot"
+                meta = f"DeskPilot · {self._voice_mode}" if self._voice_mode in ("live", "silent", "local") else "DeskPilot"
             if self._live_bubble is not None:
                 if text:
                     self._live_bubble.set_text(text)
@@ -1855,7 +1860,7 @@ class MainWindow(QMainWindow):
         try:
             self._set_run_button(True)
 
-            label_txt = "You" if source == "typed" else ("You · voice" if source == "live" else "You · voice (silent)")
+            label_txt = "You" if source == "typed" else ("You · voice" if source == "live" or self._voice_mode == "local" else "You · voice (silent)")
             self._feed_add(BubbleRow(task, "user", label_txt))
             self._feed_info(f"{'Computer task' if source == 'typed' else 'Voice task'} started · model {client.model} · up to {int(cfgd.get('max_steps', 25) or 25)} steps", "info")
             self.preview_caption.setText("Starting…")
@@ -2117,7 +2122,7 @@ class MainWindow(QMainWindow):
             elif st in ("connecting", "reconnecting"):
                 self.pill.set_state("warn", "Connecting…" if st == "connecting" else "Reconnecting…")
             else:
-                self.pill.set_state("voice", "Listening" if self._voice_mode == "silent" else "Live")
+                self.pill.set_state("voice", "Listening" if self._voice_mode in ("silent", "local") else "Live")
             return
         self.pill.set_state("idle", "Ready")
 

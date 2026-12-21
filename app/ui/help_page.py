@@ -64,8 +64,8 @@ def build_help_page(parent: QWidget | None = None) -> QWidget:
                              "and it checks the screen again after each one."))
     card.lay.addWidget(_step(3, "Or just talk",
                              "On the Voice page press Start voice and just talk. With a Gemini key DeskPilot speaks over a real-time Gemini Live "
-                             "session; with any other provider it automatically falls back to the silent pipeline: microphone → speech-to-text → reply → "
-                             "text-to-speech (or text only). “Listen once” is push-to-talk."))
+                             "session; with any other provider it automatically switches to the free on-device voice: microphone → speech-to-text "
+                             "(Vosk) → reply → Windows text-to-speech. The small recognition model downloads once the first time. “Listen once” is push-to-talk."))
     v.addWidget(card)
 
     # ---- Safety ------------------------------------------------------------
@@ -83,13 +83,18 @@ def build_help_page(parent: QWidget | None = None) -> QWidget:
 
     # ---- Voice modes -------------------------------------------------------
     card = Card()
-    card.add_header("How voice works", "Two engines, one switch", icon="mic")
+    card.add_header("How voice works", "Three engines, one switch", icon="mic")
     card.lay.addWidget(_bullet("spark", "accent_soft", "Gemini Live",
                                "A single real-time WebSocket session to Gemini: you speak, it answers with natural speech and can call the computer-use tool to run "
                                "desktop tasks while you keep talking. Needs a Google AI Studio key with the native Gemini toggle on."))
+    card.lay.addWidget(_bullet("wave", "accent_soft", "Local voice",
+                               "Used automatically when Gemini Live isn't available (another provider, model retired, quota). Speech is transcribed on your PC with "
+                               "Vosk, a small router decides whether to chat or start a computer task, and the reply is spoken by a Windows voice — nothing is sent to "
+                               "the provider for speech. The recognition model downloads once (about 40 MB) on first use; the chat model still needs an API key."))
     card.lay.addWidget(_bullet("wave", "muted", "Silent fallback",
-                               "Used automatically when Gemini Live is unavailable (wrong provider, model retired, quota). Speech is transcribed, a small router decides "
-                               "whether to chat or start a computer task, and the reply is spoken if the provider has a text-to-speech endpoint — otherwise you get text."))
+                               "Cloud speech through your provider, picked in the engine menu on the Voice page (or automatic if the on-device engine isn't available in "
+                               "a build). Speech is transcribed, a small router decides whether to chat or start a computer task, and the reply is spoken if the provider "
+                               "has a text-to-speech endpoint — otherwise you get text."))
     card.lay.addWidget(_bullet("keyboard", "dim", "Type to talk",
                                "The input under the transcript sends typed text through whichever voice engine is active, so you can use voice features without a microphone."))
     v.addWidget(card)
@@ -107,7 +112,9 @@ def build_help_page(parent: QWidget | None = None) -> QWidget:
                                "Check Windows Settings → Privacy → Microphone and make sure a default input device exists. You can always keep using Type to talk; "
                                "the agent itself needs no microphone at all."))
     card.lay.addWidget(_bullet("speaker", "amber", "No sound from replies",
-                               "Some OpenAI-compatible servers have no /audio/speech endpoint. DeskPilot detects this after a few tries and silently keeps answering in text."))
+                               "In Local voice mode replies use a Windows voice — make sure one is installed under Windows Settings → Time & language → Speech. "
+                               "In the Silent fallback, some OpenAI-compatible servers have no /audio/speech endpoint; DeskPilot detects this after a few tries and "
+                               "silently keeps answering in text."))
     card.lay.addWidget(_bullet("info", "muted", "Where settings live",
                                "%APPDATA%\\DeskPilot\\config.json. The API key inside is encrypted for your Windows user only; deleting the file resets everything."))
     v.addWidget(card)

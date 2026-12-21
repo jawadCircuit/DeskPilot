@@ -20,7 +20,7 @@ sys.path.insert(0, ROOT)
 os.environ.setdefault("DESKPILOT_DATA_DIR", tempfile.mkdtemp(prefix="deskpilot_test_"))
 
 from tests.mock_services import FAKE_PCM, GEMINI_KEY, OPENAI_KEY, MockHTTPServer, MockLiveServer  # noqa: E402
-from app import actions, agent, config, llm, vision, voice  # noqa: E402
+from app import actions, agent, config, llm, local_speech, vision, voice  # noqa: E402
 from app.actuator import StopRequested  # noqa: E402
 from app.agent import AgentRunner  # noqa: E402
 from app.voice import SilentVoice, VoiceManager  # noqa: E402
@@ -931,23 +931,145 @@ def test_voice_live_model_fallback(monkeypatch):
         live.stop()
 
 
-def test_voice_manager_selection(mock: MockHTTPServer):
+def test_voice_manager_selection(mock: MockHTTPServer, monkeypatch):
     vm = VoiceManager(lambda e, d: None, DummyPlayer(), DummyClip())
     g = _gemini_cfg(mock)
+    oa = _openai_cfg(mock)
+
+    # --- On-device speech available (the shipped exe)
+    monkeypatch.setattr(local_speech, "local_available", lambda: True)
+    monkeypatch.setattr(local_speech, "stt_available", lambda: True)
+    monkeypatch.setattr(local_speech, "tts_available", lambda: True)
+    monkeypatch.setattr(local_speech, "voice_name", lambda: "Microsoft Zira Desktop")
+
+    # Gemini native is never slowed down or replaced: auto stays on real-time Live.
     assert vm.preferred_mode_for(g) == "live"
     assert vm.preferred_mode_for({**g, "voice_mode": "silent"}) == "silent"
+    assert vm.preferred_mode_for({**g, "voice_mode": "local"}) == "local"
     assert vm.preferred_mode_for({**g, "voice_mode": "off"}) == "off"
     assert vm.preferred_mode_for({**g, "api_key": ""}) == "off"
-    oa = _openai_cfg(mock)
-    assert vm.preferred_mode_for(oa) == "silent", "non-Gemini key must fall back to silent voice"
-    assert vm.preferred_mode_for({**oa, "voice_mode": "live"}) == "silent"
+    assert vm.preferred_mode_for({**g, "voice_mode": "local", "api_key": ""}) == "off"
+
+    # Text-only providers automatically get the free local speech layer...
+    assert vm.preferred_mode_for(oa) == "local", "auto must pick on-device speech for text-only providers"
+    assert vm.preferred_mode_for({**oa, "voice_mode": "local"}) == "local"
+    # ...while the cloud silent engine stays available as an explicit choice.
+    assert vm.preferred_mode_for({**oa, "voice_mode": "silent"}) == "silent"
+    assert vm.preferred_mode_for({**oa, "voice_mode": "live"}) == "local"
     assert vm.preferred_mode_for({**oa, "api_key": ""}) == "off"
     mode, text = vm.describe(oa)
+    assert mode == "local" and "on-device" in text.lower() and "zira" in text.lower(), text
+    mode, text = vm.describe({**oa, "voice_mode": "silent"})
     assert mode == "silent" and "whisper" in text.lower(), text
     mode, text = vm.describe(g)
     assert mode == "live" and "Gemini Live" in text, text
-    # A Gemini-looking key with native disabled is not Live-capable
+    # A Gemini-looking key with native disabled is not Live-capable -> local speech in auto
+    assert vm.preferred_mode_for({**g, "native_gemini": False}) == "local"
+
+    # --- On-device speech unavailable (old/missing build): graceful cloud fallback
+    monkeypatch.setattr(local_speech, "local_available", lambda: False)
+    assert vm.preferred_mode_for(oa) == "silent"
     assert vm.preferred_mode_for({**g, "native_gemini": False}) == "silent"
+    assert vm.preferred_mode_for({**oa, "voice_mode": "local"}) == "off"
+    assert vm.preferred_mode_for({**oa, "voice_mode": "live"}) == "silent"
+    mode, text = vm.describe({**oa, "voice_mode": "local"})
+    assert mode == "off" and "isn't available" in text.lower(), text
+
+
+def test_local_voice_engine(mock: MockHTTPServer, monkeypatch):
+    """Auto-selected on-device speech: Vosk in, Windows SAPI out, zero provider speech calls."""
+    st = mock.state
+    calls: list[tuple] = []
+
+    def fake_transcribe(wav, on_status=None):
+        calls.append(("stt", bytes(wav)))
+        return fake_transcribe.text
+
+    def fake_synth(text, voice="auto"):
+        calls.append(("tts", text))
+        if fake_synth.fail:
+            raise local_speech.LocalSpeechError("no Windows voice installed")
+        return b"RIFF" + b"\x00" * 60
+
+    fake_transcribe.text = "open notepad and type local hello"
+    fake_synth.fail = False
+    fake_synth.calls = 0
+    monkeypatch.setattr(local_speech, "local_available", lambda: True)
+    monkeypatch.setattr(local_speech, "tts_available", lambda: True)
+    monkeypatch.setattr(local_speech, "transcribe", fake_transcribe)
+    monkeypatch.setattr(local_speech, "synthesize_wav", fake_synth)
+
+    cfg = _openai_cfg(mock, models_cache=["gpt-4o", "whisper-1", "gpt-4o-mini-tts"])
+    wav = b"RIFF" + b"\x00" * 60
+    player, clip = DummyPlayer(), DummyClip()
+    events: list[tuple[str, dict]] = []
+    tasks: list[str] = []
+    sv = SilentVoice(cfg, lambda e, d: events.append((e, d)), player, clip,
+                     task_running=lambda: False, on_stop=lambda: None, on_task=lambda t: tasks.append(t),
+                     speak_enabled=lambda: True, engine="local")
+    assert sv.mode == "local" and sv.engine == "local"
+    n_cloud = len(mock.find("/audio/speech")) + len(mock.find("/audio/transcriptions"))
+
+    # Computer request -> local STT -> router -> local TTS ack -> task
+    st.openai_replies = [json.dumps({"mode": "computer", "reply": "On it.", "task": "Open Notepad and type local hello"})]
+    sv._process(wav)
+    assert tasks == ["Open Notepad and type local hello"], tasks
+    assert calls[0] == ("stt", wav) and calls[1] == ("tts", "On it."), calls
+    assert clip.played and clip.played[0][1] == "wav" and clip.played[0][0].startswith(b"RIFF"), clip.played
+    assert player.fed == [], "local speech must not feed the cloud PCM player"
+    assert any(e == "user_text" and d["text"] == "open notepad and type local hello" for e, d in events)
+    assert ("state", {"state": "listening", "mode": "local"}) in events, events
+    assert len(mock.find("/audio/speech")) + len(mock.find("/audio/transcriptions")) == n_cloud, \
+        "the local engine must never call the provider's speech endpoints"
+
+    # Chat reply -> local TTS for the whole reply
+    events.clear(); calls.clear(); clip.played.clear()
+    st.openai_replies = [json.dumps({"mode": "chat", "reply": "Local and clear.", "task": ""})]
+    sv._process(wav)
+    assert [d["text"] for e, d in events if e == "assistant_text"] == ["Local and clear."]
+    assert ("tts", "Local and clear.") in calls and clip.played and clip.played[0][1] == "wav"
+    assert any(e == "state" and d == {"state": "speaking", "mode": "local"} for e, d in events), events
+
+    # speak_replies off -> no synthesis at all
+    events.clear(); calls.clear(); clip.played.clear()
+    sv.speak_enabled = lambda: False
+    st.openai_replies = [json.dumps({"mode": "chat", "reply": "Quiet please.", "task": ""})]
+    sv._process(wav)
+    assert not any(c[0] == "tts" for c in calls) and clip.played == []
+    assert [d["text"] for e, d in events if e == "assistant_text"] == ["Quiet please."]
+    sv.speak_enabled = lambda: True
+
+    # STT failure -> helpful error (no crash, no cloud fallback)
+    events.clear()
+    def broken_stt(_wav, on_status=None):
+        raise local_speech.LocalSpeechError("model folder is damaged")
+    monkeypatch.setattr(local_speech, "transcribe", broken_stt)
+    sv._process(wav)
+    assert any(e == "error" and "model folder is damaged" in d["message"] and "Settings" in d["message"] for e, d in events), events
+    monkeypatch.setattr(local_speech, "transcribe", fake_transcribe)
+
+    # TTS failure -> degrades to text-only, never retried, never falls back to cloud speech
+    events.clear(); calls.clear()
+    fake_synth.fail = True
+    def counting_synth(text, voice="auto"):
+        fake_synth.calls += 1
+        return fake_synth(text, voice)
+    monkeypatch.setattr(local_speech, "synthesize_wav", counting_synth)
+    st.openai_replies = [json.dumps({"mode": "chat", "reply": "Hi.", "task": ""})]
+    sv._process(wav)
+    assert [d["text"] for e, d in events if e == "assistant_text"] == ["Hi."]
+    assert sv._tts_ok is False and any(e == "info" and "staying silent" in d["message"] for e, d in events), events
+    first = fake_synth.calls
+    sv._process(wav)
+    assert fake_synth.calls == first, "local TTS must not be retried after being disabled"
+    assert len(mock.find("/audio/speech")) + len(mock.find("/audio/transcriptions")) == n_cloud
+
+    # The real module's WAV reader rejects junk cleanly instead of raising something odd
+    try:
+        local_speech._wav_to_pcm16(b"not a wav")
+        raise AssertionError("junk WAV must raise LocalSpeechError")
+    except local_speech.LocalSpeechError:
+        pass
 
 
 def _collect(events):
@@ -1078,7 +1200,7 @@ def test_no_wake_word_gate(mock: MockHTTPServer):
         mode, text = vm.describe(_gemini_cfg(mock, **kw))
         assert mode == "live" and "wake" not in text.lower(), text
         mode, text = vm.describe(_openai_cfg(mock, **kw))
-        assert mode == "silent" and "wake" not in text.lower(), text
+        assert mode in ("local", "silent") and "wake" not in text.lower(), text
 
     # A LiveSession built from a config with the old flag starts listening, not waiting
     sess = voice.LiveSession(_gemini_cfg(mock, wake_word_enabled=True), lambda e, d: None, DummyPlayer())
@@ -1390,7 +1512,8 @@ def main() -> int:
         ("agent stop during model call", lambda: test_agent_stop_during_llm(_Monkey())),
         ("Gemini Live voice", lambda: test_voice_live(_Monkey())),
         ("Gemini Live model fallback", lambda: test_voice_live_model_fallback(_Monkey())),
-        ("voice mode selection", lambda: test_voice_manager_selection(mock)),
+        ("voice mode selection (auto -> Live / local / cloud)", lambda: test_voice_manager_selection(mock, _Monkey())),
+        ("local on-device voice engine", lambda: test_local_voice_engine(mock, _Monkey())),
         ("silent fallback voice", lambda: test_silent_voice(mock)),
         ("silent voice via Gemini key", lambda: test_silent_voice_gemini(mock)),
         ("no wake-word gate (talk straight away)", lambda: test_no_wake_word_gate(mock)),

@@ -38,7 +38,7 @@ from PySide6.QtGui import QColor, QPainter, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication, QScrollArea  # noqa: E402
 
 from tests.mock_services import GEMINI_KEY, OPENAI_KEY, MockHTTPServer, MockLiveServer  # noqa: E402
-from app import agent as agent_mod, vision, voice as voice_mod  # noqa: E402
+from app import agent as agent_mod, local_speech, vision, voice as voice_mod  # noqa: E402
 from app.actuator import StopRequested  # noqa: E402
 from app.config import Config  # noqa: E402
 from app.ui import theme as T  # noqa: E402
@@ -774,7 +774,7 @@ def test_silent_voice_and_hotkey(mock: MockHTTPServer) -> None:
     orig_mic = voice_mod.MicStream
     voice_mod.MicStream = FakeMic
     FakeMic.instances.clear()
-    win, fake, cfg = make_window(mock)
+    win, fake, cfg = make_window(mock, voice_mode="silent")
     try:
         wait_idle(win)
         wait_until(lambda: win._cached_models(), 6, "models fetched")
@@ -836,10 +836,10 @@ def test_silent_voice_and_hotkey(mock: MockHTTPServer) -> None:
         assert cfg.get("voice_mode") == "off" and not win._voice_online
         assert win.orb_state.text() == "Voice is off"
         assert "off" in win.engine_desc.text().lower()
-        # Back to Auto -> ready but not started.
-        win.engine_combo.setCurrentIndex(win.engine_combo.findData("auto"))
+        # Back to the Silent fallback engine -> ready but not started.
+        win.engine_combo.setCurrentIndex(win.engine_combo.findData("silent"))
         pump(120)
-        assert cfg.get("voice_mode") == "auto" and not win._voice_online
+        assert cfg.get("voice_mode") == "silent" and not win._voice_online
         assert win.engine_desc.text().startswith("Silent fallback")
 
         # Start again, then the global hotkey event stops everything.
@@ -860,17 +860,30 @@ def test_silent_voice_and_hotkey(mock: MockHTTPServer) -> None:
 # Group 6: failed Gemini Live connect falls back to silent automatically
 # ----------------------------------------------------------------------------
 def test_live_connect_failure_falls_back(mock: MockHTTPServer) -> None:
-    st = mock.state
+    """Gemini Live can't connect: auto falls back to the free on-device speech layer (not paid cloud TTS)."""
     orig_ws = voice_mod.gemini_ws_url
     orig_mic = voice_mod.MicStream
+    orig_local = {n: getattr(local_speech, n) for n in ("local_available", "stt_available", "tts_available", "voice_name", "transcribe", "synthesize_wav")}
+    tts_calls: list[str] = []
     # Port 9 (discard) on localhost refuses immediately → LiveSession connect_failed.
     voice_mod.gemini_ws_url = lambda base, key: "ws://127.0.0.1:9/v1beta/models/gemini-4-live:didFail"
     voice_mod.MicStream = FakeMic
     FakeMic.instances.clear()
+    local_speech.local_available = lambda: True
+    local_speech.stt_available = lambda: True
+    local_speech.tts_available = lambda: True
+    local_speech.voice_name = lambda: "Microsoft Zira Desktop"
+    local_speech.transcribe = lambda wav, on_status=None: "are you there"
+    def fake_synth(text, voice="auto"):
+        tts_calls.append(text)
+        return b"RIFF" + b"\x00" * 60
+    local_speech.synthesize_wav = fake_synth
     win, fake, cfg = make_window(
         mock, provider="gemini", base_url=mock.gemini_base, api_key=GEMINI_KEY, native_gemini=True,
         model="auto", voice_mode="auto",
     )
+    # Complete clip playback immediately so the reply turn finishes (and no thread waits 120 s).
+    win.clip_player.play = lambda data, fmt, on_done=None: on_done and on_done()  # type: ignore[method-assign]
     try:
         wait_idle(win)
         wait_until(lambda: win._cached_models(), 6, "gemini models fetched")
@@ -878,25 +891,125 @@ def test_live_connect_failure_falls_back(mock: MockHTTPServer) -> None:
         pump(40)
         assert win.voice.preferred_mode_for(cfg.as_dict()) == "live"
         win.voice_toggle_btn.click()
-        wait_until(lambda: win._voice_online and win._voice_mode == "silent" and win._voice_state == "listening", 10, "fallback to silent")
+        wait_until(lambda: win._voice_online and win._voice_mode == "local" and win._voice_state == "listening", 10, "fallback to local")
         pump(120)
         infos = _infos(win.voice_feed)
-        assert any("silent fallback" in t.lower() for t in infos), infos
+        assert any("switching to local voice" in t.lower() for t in infos), infos
         assert win.orb.state() == "listening" and win.orb_state.text() == "Listening"
-        assert win.voice_summary.text().startswith("Silent fallback"), win.voice_summary.text()
+        assert win.voice_summary.text().startswith("Local voice"), win.voice_summary.text()
         assert win.voice_toggle_btn.text() == "Stop voice"
-        # The fallback engine works: typed text gets a Gemini mock reply (and speech).
+        assert "Local voice" in win.orb_sub.text(), win.orb_sub.text()
+        # The fallback engine works: typed text gets a Gemini mock reply spoken on-device.
+        n_speech = len(mock.find(":generateContent"))
         win.voice_input.setPlainText("Are you there?")
         win.voice_send_btn.click()
         wait_until(lambda: any(b.role == "assistant" and "Hello from mock Gemini" in b.text() for b in _bubbles(win.voice_feed)), 10, "fallback reply")
-        assert any(":generateContent" in r["path"] for r in mock.find(":generateContent")), "expected Gemini REST calls"
+        wait_until(lambda: len(tts_calls) >= 1, 5, "local speech for the reply")
+        pump(80)
+        assert len(mock.find(":generateContent")) == n_speech + 1, "only the chat request, no cloud TTS/STT call"
         shot(win, "voice_fallback")
 
         win.voice_toggle_btn.click()
         wait_until(lambda: not win._voice_online and win.voice.mode == "off", 6, "fallback stopped")
         assert win.orb.state() == "off"
     finally:
+        for n, v in orig_local.items():
+            setattr(local_speech, n, v)
         voice_mod.gemini_ws_url = orig_ws
+        voice_mod.MicStream = orig_mic
+        close_window(win)
+
+
+# ----------------------------------------------------------------------------
+# Group 6b: auto picks the local voice for text-only providers + manual dropdown
+# ----------------------------------------------------------------------------
+def test_local_voice_auto(mock: MockHTTPServer) -> None:
+    st = mock.state
+    orig_mic = voice_mod.MicStream
+    orig_local = {n: getattr(local_speech, n) for n in ("local_available", "stt_available", "tts_available", "voice_name", "transcribe", "synthesize_wav")}
+    tts_calls: list[str] = []
+    voice_mod.MicStream = FakeMic
+    FakeMic.instances.clear()
+    local_speech.local_available = lambda: True
+    local_speech.stt_available = lambda: True
+    local_speech.tts_available = lambda: True
+    local_speech.voice_name = lambda: "Microsoft Zira Desktop"
+    local_speech.transcribe = lambda wav, on_status=None: "hello local voice"
+    def fake_synth(text, voice="auto"):
+        tts_calls.append(text)
+        return b"RIFF" + b"\x00" * 60
+    local_speech.synthesize_wav = fake_synth
+    win, fake, cfg = make_window(mock)      # custom OpenAI-compatible provider, voice_mode = auto
+    # Complete clip playback immediately so the reply turn finishes (and no thread waits 120 s).
+    win.clip_player.play = lambda data, fmt, on_done=None: on_done and on_done()  # type: ignore[method-assign]
+    try:
+        wait_idle(win)
+        wait_until(lambda: win._cached_models(), 6, "models fetched")
+        assert win.voice.preferred_mode_for(cfg.as_dict()) == "local", "text-only provider + auto => local speech"
+        win.show_page("voice")
+        pump(60)
+        desc = win.engine_desc.text()
+        assert desc.startswith("Local voice") and "on-device" in desc.lower(), desc
+        assert win.engine_combo.currentData() == "auto"
+        assert "Local voice" in win.orb_sub.text(), win.orb_sub.text()
+        assert win.control_voice_pill._text == "Ready"
+
+        win.voice_toggle_btn.click()
+        wait_until(lambda: win._voice_online and win._voice_state == "listening" and win._voice_mode == "local", 8, "local listening")
+        pump(100)
+        assert win.orb.state() == "listening" and win.orb_state.text() == "Listening"
+        assert win.voice_summary.text().startswith("Local voice"), win.voice_summary.text()
+        assert win.listen_btn.isEnabled() and win.control_voice_pill._text == "Listening"
+        assert win.pill._text == "Listening", win.pill._text
+
+        # Type-to-talk: router JSON -> reply -> on-device TTS, zero cloud speech calls.
+        st.openai_replies = ['{"mode":"chat","reply":"Local engine here, crystal clear.","task":""}']
+        n_audio = len(mock.find("/audio/speech")) + len(mock.find("/audio/transcriptions"))
+        n_chat = len(mock.find("/chat/completions"))
+        win.voice_input.setPlainText("Hello local engine")
+        win.voice_send_btn.click()
+        wait_until(lambda: any(b.role == "assistant" and b.text() == "Local engine here, crystal clear." for b in _bubbles(win.voice_feed)), 10, "local reply")
+        wait_until(lambda: len(tts_calls) >= 1, 5, "local TTS called")
+        pump(100)
+        assert len(mock.find("/chat/completions")) == n_chat + 1
+        assert len(mock.find("/audio/speech")) + len(mock.find("/audio/transcriptions")) == n_audio, \
+            "local engine must not call paid provider speech endpoints"
+        assert "Local engine here, crystal clear." in tts_calls, tts_calls
+        user = [b for b in _bubbles(win.voice_feed) if b.role == "user"][-1]
+        assert user.text() == "Hello local engine" and "typed" in user._meta.text().lower(), user._meta.text()
+        reply = [b for b in _bubbles(win.voice_feed) if b.role == "assistant"][-1]
+        assert reply._meta.text() == "DeskPilot", reply._meta.text()
+        wait_until(lambda: win.control_voice_pill._text == "Listening", 5, f"local pill back to Listening (state={win._voice_state!r}, pill={win.control_voice_pill._text!r})")
+        shot(win, "voice_local")
+
+        # Manual dropdown: Local -> Silent fallback (cloud speech) restarts the engine in that mode.
+        win.engine_combo.setCurrentIndex(win.engine_combo.findData("silent"))
+        wait_until(lambda: cfg.get("voice_mode") == "silent" and win._voice_online and win._voice_mode == "silent" and win._voice_state == "listening", 8, "switch to cloud silent")
+        pump(100)
+        assert win.engine_desc.text().startswith("Silent fallback"), win.engine_desc.text()
+        tts_before = len(tts_calls)
+        n_speech = len(mock.find("/audio/speech"))
+        st.openai_replies = ['{"mode":"chat","reply":"Cloud voice here.","task":""}']
+        win.voice_input.setPlainText("Hello cloud engine")
+        win.voice_send_btn.click()
+        wait_until(lambda: any(b.role == "assistant" and b.text() == "Cloud voice here." for b in _bubbles(win.voice_feed)), 10, "cloud reply")
+        wait_until(lambda: len(mock.find("/audio/speech")) == n_speech + 1, 8, "cloud TTS called")
+        assert len(tts_calls) == tts_before, "cloud silent mode must not use the local synth"
+
+        # ...and back to Local voice explicitly.
+        win.engine_combo.setCurrentIndex(win.engine_combo.findData("local"))
+        wait_until(lambda: cfg.get("voice_mode") == "local" and win._voice_online and win._voice_mode == "local" and win._voice_state == "listening", 8, "switch back to local")
+        pump(100)
+        assert win.engine_desc.text().startswith("Local voice") and "on-device" in win.engine_desc.text().lower(), win.engine_desc.text()
+
+        # Off stops voice immediately.
+        win.engine_combo.setCurrentIndex(win.engine_combo.findData("off"))
+        wait_until(lambda: cfg.get("voice_mode") == "off" and not win._voice_online, 6, "engine off")
+        pump(80)
+        assert win.orb_state.text() == "Voice is off"
+    finally:
+        for n, v in orig_local.items():
+            setattr(local_speech, n, v)
         voice_mod.MicStream = orig_mic
         close_window(win)
 
@@ -1245,7 +1358,8 @@ def main() -> int:
         ("typed task flow (OpenAI-compatible)", lambda: test_typed_task_flow(mock)),
         ("Gemini Live voice + tool task", lambda: test_live_voice_flow(mock)),
         ("silent voice + hotkey", lambda: test_silent_voice_and_hotkey(mock)),
-        ("Live connect failure -> silent fallback", lambda: test_live_connect_failure_falls_back(mock)),
+        ("Live connect failure -> local voice fallback", lambda: test_live_connect_failure_falls_back(mock)),
+        ("auto local voice for text-only providers + dropdown", lambda: test_local_voice_auto(mock)),
         ("overlay ripples + banner", lambda: test_overlay_render()),
         ("dark / light theme switch", lambda: test_theme_switch()),
         ("stale lock recovery", lambda: test_stale_lock_recovery()),

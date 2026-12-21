@@ -23,7 +23,7 @@ from collections import deque
 from typing import Any, Callable
 from urllib.parse import quote, urlparse
 
-from . import audio_io
+from . import audio_io, local_speech
 from .audio_io import AudioUnavailable, ClipPlayer, MicStream, PcmPlayer, SpeechSegmenter
 from .config import looks_like_gemini
 from .llm import (
@@ -1240,8 +1240,12 @@ class SilentVoice:
                  task_running: Callable[[], bool] | None = None,
                  on_stop: Callable[[], None] | None = None,
                  on_task: Callable[[str], None] | None = None,
-                 speak_enabled: Callable[[], bool] | None = None):
+                 speak_enabled: Callable[[], bool] | None = None,
+                 engine: str = "silent"):
         self.cfg = dict(cfg)
+        # "silent" = speech through the provider's API; "local" = Vosk + Windows SAPI on this PC.
+        self.engine = "local" if engine == "local" else "silent"
+        self.mode = self.engine
         self.emit = emit
         self.player = player
         self.clip_player = clip_player
@@ -1308,12 +1312,16 @@ class SilentVoice:
         if time.monotonic() < self._awake_until:
             return
         self._awake = False
-        self.emit("state", {"state": self._idle_state(), "mode": "silent"})
+        self.emit("state", {"state": self._idle_state(), "mode": self.mode})
 
     def start(self) -> None:
         if self._running:
             return
-        if not self.client.native and not self.client.api_key:
+        if self.engine == "local":
+            if not self.client.native and not self.client.api_key:
+                self.emit("error", {"message": "Local voice needs an API key for the chat model. Add one in Settings."})
+                return
+        elif not self.client.native and not self.client.api_key:
             self.emit("error", {"message": "Silent voice needs an API key for transcription. Add one in Settings."})
             return
         self._stop.clear()
@@ -1339,7 +1347,7 @@ class SilentVoice:
         self._queue = queue.Queue()
         self._worker = threading.Thread(target=self._worker_loop, name="silent-voice", daemon=True)
         self._worker.start()
-        self.emit("state", {"state": self._idle_state(), "mode": "silent"})
+        self.emit("state", {"state": self._idle_state(), "mode": self.mode})
 
     def stop(self) -> None:
         self._stop.set()
@@ -1365,7 +1373,7 @@ class SilentVoice:
         self._worker = None
         self.player.interrupt()
         self.clip_player.stop()
-        self.emit("state", {"state": "off", "mode": "silent"})
+        self.emit("state", {"state": "off", "mode": self.mode})
 
     def listen_once(self) -> None:
         """Push-to-talk: capture the next utterance even if it's quiet."""
@@ -1377,14 +1385,14 @@ class SilentVoice:
         self._ptt = True
         self._ptt_until = time.monotonic() + 15.0
         self._segmenter.arm(15.0)
-        self.emit("state", {"state": "listening_once", "mode": "silent"})
+        self.emit("state", {"state": "listening_once", "mode": self.mode})
 
     def cancel_listen(self) -> None:
         self._ptt = False
         if self._segmenter is not None:
             self._segmenter.cancel()
         if not self._requesting.is_set() and not self._speaking:
-            self.emit("state", {"state": self._idle_state(), "mode": "silent"})
+            self.emit("state", {"state": self._idle_state(), "mode": self.mode})
 
     # -- audio callbacks -----------------------------------------------------
     def _on_mic_chunk(self, pcm: bytes) -> None:
@@ -1418,7 +1426,7 @@ class SilentVoice:
                 self._process(wav)
             except Exception as exc:  # noqa: BLE001
                 self.emit("error", {"message": f"Voice error: {exc}"})
-                self.emit("state", {"state": self._idle_state(), "mode": "silent"})
+                self.emit("state", {"state": self._idle_state(), "mode": self.mode})
 
     def _echoless_chime(self) -> None:
         """Quiet 'I'm listening' blip when voice wakes up; the mic gate is held while it plays."""
@@ -1443,23 +1451,32 @@ class SilentVoice:
         try:
             if not asleep:
                 self.emit("vad", {"state": "thinking"})
-                self.emit("state", {"state": "transcribing", "mode": "silent"})
-            models = resolve_speech_models(self.cfg, self.client)
+                self.emit("state", {"state": "transcribing", "mode": self.mode})
+            if self.engine == "local":
+                models = {"stt": "Vosk (on-device)", "tts": "Windows speech"}
+            else:
+                models = resolve_speech_models(self.cfg, self.client)
             self._stt_model, self._tts_model = models["stt"], models["tts"]
             try:
-                text = transcribe_audio(self.cfg, wav, client=self.client)
-            except SpeechError as exc:
+                if self.engine == "local":
+                    text = local_speech.transcribe(wav, on_status=self._local_status)
+                else:
+                    text = transcribe_audio(self.cfg, wav, client=self.client)
+            except (SpeechError, local_speech.LocalSpeechError) as exc:
                 self._stt_errors += 1
+                msg = getattr(exc, "message", None) or str(exc)
                 if asleep:
                     # Keep quiet about background talk; only mention repeated failures.
                     if self._stt_errors in (1, 10, 50):
-                        self.emit("error", {"message": f"Transcription failed while waiting for the wake word: {exc.message[:160]}"})
+                        self.emit("error", {"message": f"Transcription failed while waiting for the wake word: {msg[:160]}"})
                 else:
                     hint = ""
-                    if not self.client.native and self._stt_errors >= 1:
+                    if self.engine == "local":
+                        hint = " You can pick another engine in Settings > Voice."
+                    elif not self.client.native and self._stt_errors >= 1:
                         hint = (" Tip: add a Gemini key under Settings > Voice, or use a provider with Whisper "
                                 "(OpenAI, Groq, OpenRouter).")
-                    self.emit("error", {"message": f"Transcription failed: {exc.message}{hint}"})
+                    self.emit("error", {"message": f"Transcription failed: {msg}{hint}"})
                 return
             text = (text or "").strip()
             if not text:
@@ -1483,7 +1500,7 @@ class SilentVoice:
                     self._awake = True
                     self._awake_until = time.monotonic() + WAKE_AWAKE_TIMEOUT_S
                     stay_awake = True
-                    self.emit("state", {"state": "awake", "mode": "silent"})
+                    self.emit("state", {"state": "awake", "mode": self.mode})
                     self._echoless_chime()
                     return
                 text = rest  # "Hey DeskPilot, open notepad" -> run the request straight away
@@ -1501,7 +1518,7 @@ class SilentVoice:
                 self.emit("info", {"message": "I'm still working on the current task - say 'stop' to cancel it first."})
                 return
 
-            self.emit("state", {"state": "thinking", "mode": "silent"})
+            self.emit("state", {"state": "thinking", "mode": self.mode})
             decision = self._route(text)
             mode = decision.get("mode", "chat")
             reply = str(decision.get("reply") or "").strip()
@@ -1522,14 +1539,14 @@ class SilentVoice:
             self._requesting.clear()
             if not self._stop.is_set():
                 if not gated:
-                    self.emit("state", {"state": "listening", "mode": "silent"})
+                    self.emit("state", {"state": "listening", "mode": self.mode})
                 elif stay_awake:
                     # Just woken by the wake word alone: stay awake briefly for the request.
                     self._arm_wake_timer()
                 else:
                     # One request handled (or background talk ignored): back to waiting for the wake word.
                     self._awake = False
-                    self.emit("state", {"state": "waiting", "mode": "silent"})
+                    self.emit("state", {"state": "waiting", "mode": self.mode})
 
     def _route(self, text: str) -> dict[str, Any]:
         raw = self.client.complete(
@@ -1545,6 +1562,10 @@ class SilentVoice:
         if mode not in ("chat", "computer"):
             mode = "chat"
         return {"mode": mode, "reply": str(obj.get("reply") or "").strip(), "task": str(obj.get("task") or "").strip()}
+
+    def _local_status(self, message: str) -> None:
+        """Progress notes from the on-device speech layer (e.g. the one-time model download)."""
+        self.emit("info", {"message": message})
 
     # -- speech output -------------------------------------------------------
     def speak_text(self, text: str, block: bool = False) -> None:
@@ -1577,9 +1598,12 @@ class SilentVoice:
         clean = _tts_clean(text)
         if not clean:
             return
-        self.emit("state", {"state": "speaking", "mode": "silent"})
+        self.emit("state", {"state": "speaking", "mode": self.mode})
         # Let the microphone gate settle before audio starts.
         time.sleep(0.05)
+        if self.engine == "local":
+            self._speak_local(clean[:3500])
+            return
         try:
             data, fmt = synthesize_speech(self.cfg, clean[:3500], self._voice, client=self.client)
             self._tts_ok = True
@@ -1612,6 +1636,34 @@ class SilentVoice:
             done.wait(120.0)
             time.sleep(0.25)
 
+    def _speak_local(self, text: str) -> None:
+        """Speak through the Windows speech voices on this PC - no network, no charges."""
+        if not local_speech.tts_available():
+            self._tts_ok = False
+            if not self._warned_text_only:
+                self._warned_text_only = True
+                self.emit("info", {"message": "Windows speech voices aren't available here - staying silent and replying in text."})
+            return
+        try:
+            data = local_speech.synthesize_wav(text)
+            self._tts_ok = True
+        except local_speech.LocalSpeechError as exc:
+            # Local synthesis failures are usually persistent (no Windows voices, blocked
+            # PowerShell), so degrade to text-only right away instead of retrying every turn.
+            self._tts_errors += 1
+            self._tts_ok = False
+            if not self._warned_text_only:
+                self._warned_text_only = True
+                self.emit("info", {"message": "Local speech output isn't available - staying silent and replying in text. " + str(exc)[:140]})
+            return
+        if self._stop.is_set():
+            return
+        self.player.interrupt()
+        done = threading.Event()
+        self.clip_player.play(data, "wav", on_done=done.set)
+        done.wait(120.0)
+        time.sleep(0.25)   # tiny tail so the mic doesn't clip the last syllable
+
 
 def _tts_clean(text: str) -> str:
     t = re.sub(r"```.*?```", " ", text, flags=re.S)
@@ -1640,8 +1692,8 @@ class VoiceManager:
         self.on_stop = on_stop or (lambda: None)
         self.task_running = task_running or (lambda: False)
         self.speak_enabled = speak_enabled or (lambda: True)
-        self.mode = "off"          # off | live | silent
-        self.preferred = "auto"    # auto | live | silent | off
+        self.mode = "off"          # off | live | silent (cloud speech) | local (on-device speech)
+        self.preferred = "auto"    # auto | live | silent | local | off
         self._live: LiveSession | None = None
         self._silent: SilentVoice | None = None
         self._cfg: dict[str, Any] = {}
@@ -1650,7 +1702,7 @@ class VoiceManager:
     # -- helpers -------------------------------------------------------------
     @property
     def running(self) -> bool:
-        return self.mode in ("live", "silent")
+        return self.mode in ("live", "silent", "local")
 
     def live_ready(self) -> bool:
         return self._live is not None and self._live.ready
@@ -1669,17 +1721,26 @@ class VoiceManager:
         key = str(cfg.get("api_key") or "").strip()
         base = str(cfg.get("base_url") or "")
         local_base = "localhost" in base or "127.0.0.1" in base
+        has_key = bool(key)
         # Native Live needs a key (a local Gemini-compatible test server is allowed without one).
         native_ok = bool(cfg.get("native_gemini")) and bool(key or local_base) and looks_like_gemini(key, base)
+        local_ok = local_speech.local_available()
         if pref == "silent":
             return "silent"
+        if pref == "local":
+            # On-device speech only replaces STT/TTS; a key is still needed for the chat model.
+            return "local" if (local_ok and has_key) else "off"
         if pref == "live":
-            return "live" if native_ok else "silent"
-        # auto
+            if native_ok:
+                return "live"
+            return "local" if (local_ok and has_key) else "silent"
+        # auto: native real-time voice wins (never slowed down); otherwise prefer the free
+        # on-device speech layer and only fall back to the provider's paid speech endpoints
+        # when it isn't available in this build.
         if native_ok:
             return "live"
-        if str(cfg.get("api_key") or "").strip():
-            return "silent"
+        if has_key:
+            return "local" if local_ok else "silent"
         return "off"
 
     def describe(self, cfg: dict[str, Any]) -> tuple[str, str]:
@@ -1690,6 +1751,10 @@ class VoiceManager:
             if wake:
                 return "live", f"Gemini Live - {wake}, then speak (or type)"
             return "live", "Gemini Live - real-time voice, tap to talk or just speak"
+        if mode == "local":
+            tts_name = local_speech.voice_name() if local_speech.tts_available() else ""
+            out_voice = f"{tts_name} (Windows speech)" if tts_name else ("Windows speech" if local_speech.tts_available() else "text only")
+            return "local", f"Local voice - mic → Vosk (on-device) → reply ({out_voice}, nothing sent to the provider)"
         if mode == "silent":
             client = LLMClient(cfg)
             cached = cfg.get("models_cache") or []
@@ -1702,7 +1767,10 @@ class VoiceManager:
                     return "silent", f"Silent fallback - {wake} · mic → {stt} → reply ({tts} voice or text)"
                 return "silent", f"Silent fallback - mic → {stt} → reply ({tts} voice or text)"
             return "off", "Add an API key in Settings to enable voice"
-        if not str(cfg.get("api_key") or "").strip() and str(cfg.get("voice_mode") or "auto").lower() != "off":
+        pref = str(cfg.get("voice_mode") or "auto").lower()
+        if pref == "local" and not local_speech.local_available():
+            return "off", "Local voice isn't available in this build - pick another engine in Settings"
+        if not str(cfg.get("api_key") or "").strip() and pref != "off":
             return "off", "Add an API key in Settings to enable voice"
         return "off", "Voice is off"
 
@@ -1713,8 +1781,8 @@ class VoiceManager:
         mode = force_mode or self.preferred_mode_for(cfg)
         if mode == "live":
             self._start_live(cfg)
-        elif mode == "silent":
-            self._start_silent(cfg)
+        elif mode in ("silent", "local"):
+            self._start_silent(cfg, mode)
         else:
             self.mode = "off"
             self.emit("state", {"state": "off", "mode": "off"})
@@ -1779,9 +1847,11 @@ class VoiceManager:
         session.start()
 
     def _fallback_from_live(self, reason: str) -> None:
-        """Live couldn't start (model/key/quota): switch to the silent engine automatically."""
+        """Live couldn't start (model/key/quota): switch to on-device speech when available, else cloud silent."""
         cfg = self._cfg
-        self.emit("info", {"message": f"Gemini Live unavailable ({reason[:120]}) - switching to the silent fallback."})
+        fallback = "local" if local_speech.local_available() else "silent"
+        label = "local voice" if fallback == "local" else "the silent fallback"
+        self.emit("info", {"message": f"Gemini Live unavailable ({reason[:120]}) - switching to {label}."})
         live, self._live = self._live, None
         if live is not None:
             threading.Thread(target=live.stop, daemon=True).start()
@@ -1789,13 +1859,14 @@ class VoiceManager:
             self.mode = "off"
             self.emit("state", {"state": "off", "mode": "off"})
             return
-        self._start_silent(cfg)
+        self._start_silent(cfg, fallback)
 
-    def _start_silent(self, cfg: dict[str, Any]) -> None:
-        self.mode = "silent"
+    def _start_silent(self, cfg: dict[str, Any], engine: str = "silent") -> None:
+        engine = "local" if engine == "local" else "silent"
+        self.mode = engine
         sv = SilentVoice(cfg, self._relay, self.player, self.clip_player,
                          task_running=self.task_running, on_stop=self.on_stop,
-                         on_task=self.on_task, speak_enabled=self.speak_enabled)
+                         on_task=self.on_task, speak_enabled=self.speak_enabled, engine=engine)
         self._silent = sv
         sv.start()
 
@@ -1841,7 +1912,7 @@ class VoiceManager:
                 return True
             self.emit("error", {"message": "Live session isn't ready yet - try again in a second."})
             return False
-        if self.mode == "silent" and self._silent is not None:
+        if self.mode in ("silent", "local") and self._silent is not None:
             sv = self._silent
             if sv.task_running():
                 if is_stop_phrase(text):
@@ -1858,7 +1929,7 @@ class VoiceManager:
     def _silent_text_turn(self, sv: SilentVoice, text: str) -> None:
         sv._requesting.set()
         try:
-            sv.emit("state", {"state": "thinking", "mode": "silent"})
+            sv.emit("state", {"state": "thinking", "mode": sv.mode})
             try:
                 decision = sv._route(text)
             except LLMError as exc:
@@ -1880,14 +1951,14 @@ class VoiceManager:
         finally:
             sv._requesting.clear()
             if sv.running:
-                self.emit("state", {"state": sv._idle_state(), "mode": "silent"})
+                self.emit("state", {"state": sv._idle_state(), "mode": sv.mode})
 
     def listen_once(self) -> None:
-        if self.mode == "silent" and self._silent is not None:
+        if self.mode in ("silent", "local") and self._silent is not None:
             self._silent.listen_once()
 
     def cancel_listen(self) -> None:
-        if self.mode == "silent" and self._silent is not None:
+        if self.mode in ("silent", "local") and self._silent is not None:
             self._silent.cancel_listen()
 
     def live_send_context(self, text: str) -> bool:
@@ -1896,8 +1967,8 @@ class VoiceManager:
         return False
 
     def speak_text(self, text: str) -> None:
-        """Speak text via TTS when the silent engine is active (no-op otherwise)."""
-        if self.mode == "silent" and self._silent is not None:
+        """Speak text via TTS when the silent/local engine is active (no-op otherwise)."""
+        if self.mode in ("silent", "local") and self._silent is not None:
             self._silent.speak_text(text)
 
     def configure_silent(self, cfg: dict[str, Any]) -> None:

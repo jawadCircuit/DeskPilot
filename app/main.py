@@ -31,7 +31,7 @@ def _self_test() -> int:
 
     checks: dict[str, str] = {}
     for name in ("PySide6.QtWidgets", "PySide6.QtGui", "numpy", "PIL.ImageGrab", "PIL.ImageDraw", "requests",
-                 "websockets.sync.client", "sounddevice"):
+                 "websockets.sync.client", "sounddevice", "vosk"):
         try:
             importlib.import_module(name)
             checks[name] = "ok"
@@ -42,6 +42,11 @@ def _self_test() -> int:
         checks["portaudio"] = f"ok ({len(sd.query_hostapis())} host APIs)"
     except Exception as exc:  # noqa: BLE001
         checks["portaudio"] = f"FAIL: {exc}"
+    try:
+        from . import local_speech
+        checks["local_speech"] = local_speech.self_check()
+    except Exception as exc:  # noqa: BLE001
+        checks["local_speech"] = f"FAIL: {exc}"
     ok = all(v.startswith("ok") for v in checks.values())
     report = {"ok": ok, "version": __version__, "frozen": bool(getattr(sys, "frozen", False)), "checks": checks}
     try:

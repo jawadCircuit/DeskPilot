@@ -49,6 +49,10 @@ def main() -> int:
         cmd += ["--exclude-module", f"PySide6.{mod}"]
     for mod in EXCLUDED_OTHER:
         cmd += ["--exclude-module", mod]
+    # Local voice: bundle the Vosk package with its native libvosk.dll and cffi bindings
+    # (there is no built-in PyInstaller hook for it). The 40 MB recognition model itself is
+    # downloaded once on first use, not shipped in the exe.
+    cmd += ["--collect-all", "vosk"]
     cmd.append(str(ROOT / "launcher.py"))
     print("Running:", " ".join(cmd[:12]), "...")
     rc = subprocess.run(cmd, cwd=ROOT).returncode

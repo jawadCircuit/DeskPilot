@@ -109,7 +109,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "tts_model": "auto",
     "tts_voice": "auto",
     "models_cache": [],       # last fetched model ids for the current provider/base
-    "voice_mode": "auto",     # auto | live | silent | off
+    "voice_mode": "auto",     # auto | live | local | silent | off
     "wake_word_enabled": False,          # retired: voice listens immediately after Start voice
     "wake_word": "Hey DeskPilot",        # kept for config compatibility
     "gemini_voice": "Kore",

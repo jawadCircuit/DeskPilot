@@ -5,6 +5,7 @@ numpy==2.5.5
 pillow==13.0.0
 requests==2.34.2
 websockets==17.4
+vosk==0.3.45
 
 # Build + test tooling (only needed to rebuild the exe / run the mock service tests)
 pyinstaller==6.22.3

@@ -27,7 +27,7 @@
 - **Open and yours.** MIT-licensed source, your own API key, your own settings. Swap providers whenever you like — no lock-in.
 - **It actually drives Windows.** Curved cubic-Bezier mouse glides at ~120 Hz, Unicode typing with a light human rhythm, clicks, drags, scrolling and key combos — tuned to feel fast and smooth (a full-screen glide takes about 0.08 s, typing about 7 ms per character, with sliders to slow it down).
 - **It sees what it does.** Every screenshot the model reads is mirrored in the **Live view** card, while a click-through banner and ripples show exactly where it is acting.
-- **It talks back.** Real-time **Gemini Live** speech-to-speech voice, or an automatic **silent fallback** (mic → speech-to-text → reply → text-to-speech) for any other provider. Press **Start voice** and just talk.
+- **It talks back.** Real-time **Gemini Live** speech-to-speech voice, and for any other provider a free **on-device voice** (mic → Vosk speech-to-text → reply → Windows text-to-speech) that sends nothing to the cloud for speech. **Silent fallback** (the provider's cloud speech) and **Off** are one click away in the engine menu. Press **Start voice** and just talk.
 - **It gets out of your way.** Move the mouse and the agent pauses instantly. **Ctrl+Alt+Q** is a global emergency stop that halts any task and turns voice off. A **Stop** button and a spoken "stop" work too.
 - **One clean exe.** `DeskPilot.exe` — no installer, no console window, no Python needed on the target PC.
 - **Monochrome, dark or light.** A calm black-and-white look with a single accent colour and a smooth crossfade between themes.
@@ -59,7 +59,7 @@
 | Page | What it does |
 | --- | --- |
 | **Control** | Type a task in plain English and watch it run. Live view mirrors each screenshot the model sees; quick suggestions get you started. |
-| **Voice** | Talk with DeskPilot — Gemini Live or the silent fallback engine, 30 Gemini voices, push-to-talk with **Listen once**, and typing still works any time. |
+| **Voice** | Talk with DeskPilot — Gemini Live, a free on-device voice (Vosk + Windows speech) or the cloud silent fallback, 30 Gemini voices, push-to-talk with **Listen once**, and typing still works any time. |
 | **Settings** | Providers, keys, models, mouse smoothness, typing speed, safety options and theme. Changes save automatically. |
 | **Help** | A built-in three-step guide. |
 
@@ -68,10 +68,11 @@
 | Engine | When it is used | What it does |
 | --- | --- | --- |
 | **Gemini Live** | Native Gemini + key, or Gemini Live chosen explicitly | Real-time WebSocket voice session (`BidiGenerateContent`) with tools `run_computer_task` / `stop_computer_task`, so you can talk while a task runs. 30 Gemini voices. |
-| **Silent fallback** | Automatic when Gemini Live cannot be used, fails to connect or drops as unstable; also any non-Gemini provider | Voice activity detection → speech-to-text → a small router decides *chat* vs *computer task* → reply through text-to-speech (Gemini TTS / OpenAI `tts` / `gpt-4o-mini-tts`) or plain text if the provider has no speech endpoint. |
+| **Local voice** | Automatic when Gemini Live cannot be used (any non-Gemini provider; or Live fails to connect or drops); local voice chosen explicitly | Voice activity detection → **on-device speech-to-text with [Vosk](https://alphacephei.com/vosk/)** → a small router decides *chat* vs *computer task* → reply spoken by a **Windows voice** (SAPI) and played in-app. Free, no provider speech calls, nothing sent to the cloud for speech. The small English recognition model (~40 MB) downloads once on first use to `%APPDATA%\DeskPilot\models` (override the folder with `DESKPILOT_MODEL_DIR`, or point `DESKPILOT_VOSK_MODEL` at an existing model folder). The chat model still needs an API key. |
+| **Silent fallback** | Chosen manually; automatic only if local voice isn't available in the build | Cloud speech: voice activity detection → speech-to-text → a small router decides *chat* vs *computer task* → reply through text-to-speech (Gemini TTS / OpenAI `tts` / `gpt-4o-mini-tts`) or plain text if the provider has no speech endpoint. |
 | **Off** | No key, or chosen manually | Voice disabled; typed tasks still work. |
 
-Engine choice: *Auto — Gemini Live, else silent* (default), *Gemini Live*, *Silent fallback*, *Off*. Voice starts listening the moment you press **Start voice** — no wake word needed.
+Engine choice: *Auto — Gemini Live, else local voice* (default), *Gemini Live*, *Local voice*, *Silent fallback*, *Off*. Auto never touches a working Gemini Live setup. Voice starts listening the moment you press **Start voice** — no wake word needed.
 
 Each message shows up **once**, even when the Live server is noisy: a typed message stays a single "You · typed" bubble, a reply is read from only one channel when it arrives twice, and the mic is held closed for 1.2 s after the reply audio ends so the speakers aren't sent back to Gemini as a new user turn. Self-echo turns picked up by the mic are detected and swallowed, and a computer task gets a single acknowledgement rather than a double reply.
 
@@ -114,7 +115,7 @@ DeskPilot.exe [--voice | --no-voice] [--page control|voice|settings|help] [--ver
 - `--voice` — start the voice engine on launch.
 - `--no-voice` — do not start the voice engine at launch.
 - `--page …` — open a specific page first.
-- `--self-test` — verify the bundled runtime (Qt, numpy, Pillow, requests, websockets, sounddevice + PortAudio) loads, then exit with code 0/1.
+- `--self-test` — verify the bundled runtime (Qt, numpy, Pillow, requests, websockets, sounddevice + PortAudio, Vosk) loads — and, if the local speech model is already installed, run a real Windows voice → Vosk round trip — then exit with code 0/1.
 
 ## Project layout
 
@@ -128,12 +129,13 @@ app/
   actuator.py      Win32 input: SendInput / SetCursorPos, smooth Bezier mouse, Unicode typing, wait, global hotkey
   vision.py        screenshot capture (all screens, DPI aware) → downscaled JPEG
   audio_io.py      microphone capture, PCM playback, clip playback, speech segmenter
-  voice.py         LiveSession (Gemini Live WS), SilentVoice, VoiceManager (engine choice + automatic fallback)
+  local_speech.py  on-device speech: Vosk STT, Windows SAPI TTS, one-time model download
+  voice.py         LiveSession (Gemini Live WS), SilentVoice (local + cloud speech), VoiceManager (engine choice + automatic fallback)
   ui/              PySide6 GUI: main_window, widgets, theme (painted icons/logo), overlay, help_page
 tests/
   mock_services.py local mock OpenAI-compatible + Gemini REST + Gemini Live WebSocket servers
-  test_core.py     offline core tests (19 groups: config + DPAPI, client protocols, model fallback, voice engines, agent loop, actuator/vision, …)
-  test_gui.py      offscreen GUI tests against the mocks (11 groups: pages, live/silent voice, theme switch, stale-lock recovery, task safety, API key never shown) + screenshot generator
+  test_core.py     offline core tests (20 groups: config + DPAPI, client protocols, model fallback, voice engines incl. local voice, agent loop, actuator/vision, …)
+  test_gui.py      offscreen GUI tests against the mocks (12 groups: pages, live/local/silent voice, local-voice auto pick + engine menu, theme switch, stale-lock recovery, task safety, API key never shown) + screenshot generator
 tools/
   make_icon.py     renders assets/icon.ico + icon.png from the UI's vector mark
   build_exe.py     PyInstaller build → dist\DeskPilot.exe
