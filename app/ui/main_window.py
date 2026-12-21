@@ -45,6 +45,40 @@ EXAMPLE_TASKS = (
     "Turn the volume down",
 )
 _MODEL_SEARCH_MIN = 8      # show the search box when a provider lists more models than this
+
+
+def _model_search_words(query: str) -> list[str]:
+    """Split what the user typed into lowercase keywords (any spacing or case)."""
+    return [w for w in query.lower().replace(",", " ").split() if w]
+
+
+def _letters_in_order(word: str, text: str) -> bool:
+    """True if the letters of ``word`` appear in ``text`` in order (not necessarily next to each other)."""
+    it = iter(text)
+    return all(ch in it for ch in word)
+
+
+def _model_matches_words(label: str, words: list[str], fuzzy: bool = False) -> bool:
+    low = label.lower()
+    return all(w in low or (fuzzy and _letters_in_order(w, low)) for w in words)
+
+
+def _filter_models(rows: list[tuple[str, str]], query: str) -> list[tuple[str, str]]:
+    """Models whose names contain every keyword typed (any order, any case).
+
+    ``free`` finds every ``:free`` model, ``vl free`` finds the free vision models, and if
+    nothing contains the keywords as-is it falls back to letters-in-order matching so a
+    half-typed or slightly misspelled keyword still finds its models (``nemon`` -> nemotron).
+    """
+    words = _model_search_words(query)
+    if not words:
+        return list(rows)
+    strict = [(label, data) for label, data in rows if _model_matches_words(label, words)]
+    if strict:
+        return strict
+    return [(label, data) for label, data in rows if _model_matches_words(label, words, fuzzy=True)]
+
+
 _NON_CHAT_TOKENS = ("embedding", "tts", "transcribe", "whisper", "dall-e", "moderation", "rerank", "image", "imagen",
                     "veo", "aqa", "learnlm", "live", "native-audio", "guard")
 _LIVE_TOKENS = ("live", "native-audio")
@@ -542,6 +576,7 @@ class MainWindow(QMainWindow):
         # Each model picker gets a small search box (shown when the provider lists many models).
         self._model_searches: dict[Combo, QLineEdit] = {}
         self._model_items: dict[Combo, list[tuple[str, str]]] = {}
+        self._model_keys: dict[Combo, str] = {}
         page = QWidget()
         outer = vbox(page, (0, 0, 0, 0), 0)
         scroll = QScrollArea()
@@ -737,7 +772,7 @@ class MainWindow(QMainWindow):
         c = Combo()
         c.currentIndexChanged.connect(lambda _i, k=key, cb=c: self._on_model_picked(k, cb))
         search = QLineEdit()
-        search.setPlaceholderText("Search models…")
+        search.setPlaceholderText("Search models… e.g. free, vl")
         search.setClearButtonEnabled(True)
         search.setMinimumHeight(34)
         search.setAccessibleName("Search models")
@@ -746,6 +781,7 @@ class MainWindow(QMainWindow):
         search.setVisible(False)
         self._model_searches[c] = search
         self._model_items[c] = []
+        self._model_keys[c] = key
         return c
 
     def _build_shortcuts(self) -> None:
@@ -924,42 +960,54 @@ class MainWindow(QMainWindow):
         self._update_models_note()
 
     def _fill_model_combo(self, combo: Combo, cur: str | None = None, query: str | None = None) -> None:
-        """Rebuild one model picker from its full list, filtered by the text in its search box."""
+        """Rebuild one model picker from its full list, filtered by the text in its search box.
+
+        While a search is typed, the picker previews the best match (the saved choice is not
+        changed until Enter or a click picks a model).
+        """
         full = self._model_items.get(combo) or []
         search = self._model_searches.get(combo)
         if query is None:
-            query = search.text().strip().lower() if search is not None else ""
+            query = search.text().strip() if search is not None else ""
         if cur is None:
-            cur = str(combo.currentData() or "auto")
-        rows: list[tuple[str, str | None]] = [full[0] if full else ("Auto", "auto")]
-        matched: list[tuple[str, str]] = []
+            key = self._model_keys.get(combo)
+            cur = str(self.cfg.get(key) or "auto") if key else str(combo.currentData() or "auto")
+        auto_row: tuple[str, str | None] = full[0] if full else ("Auto", "auto")
+        ranked = _filter_models([(label, data) for label, data in full[1:]], query)
+        rows: list[tuple[str, str | None]] = [auto_row]
+        # The saved/current choice always stays visible, right under "Auto".
         for label, data in full[1:]:
             if data == cur:
-                rows.append((label, data))       # keep the saved/current choice visible
-            elif not query or query in label.lower():
-                matched.append((label, data))
-        rows.extend(matched)
-        if query and not matched:
+                rows.append((label, data))
+                break
+        rows.extend((label, data) for label, data in ranked if data != cur)
+        searching = bool(_model_search_words(query))
+        if searching and not ranked:
             rows.append(("No models match the search — clear it to see all", None))
+        target = ranked[0][1] if searching and ranked else cur
         with self._quiet():
             combo.clear()
             for row_label, row_data in rows:
                 combo.addItem(row_label, row_data)
-            idx = combo.findData(cur)
+            idx = combo.findData(target)
             combo.setCurrentIndex(idx if idx >= 0 else 0)
 
     def _pick_first_model_match(self, combo: Combo) -> None:
-        """Enter in the search box jumps to the first model whose name matches."""
+        """Enter in the search box picks the top match and saves it."""
         search = self._model_searches.get(combo)
-        q = search.text().strip().lower() if search is not None else ""
-        if not q:
+        q = search.text().strip() if search is not None else ""
+        if not _model_search_words(q):
             return
         full = self._model_items.get(combo) or []
-        matches = [data for label, data in full[1:] if q in label.lower()]
-        if matches:
-            idx = combo.findData(matches[0])
-            if idx >= 0:
-                combo.setCurrentIndex(idx)
+        matches = _filter_models([(label, data) for label, data in full[1:]], q)
+        if not matches:
+            return
+        idx = combo.findData(matches[0][1])
+        if idx >= 0:
+            combo.setCurrentIndex(idx)      # may already be the previewed match
+        key = self._model_keys.get(combo)
+        if key:
+            self._on_model_picked(key, combo)   # persist even if the preview was already showing it
 
     def _resolved_summary(self) -> dict[str, str]:
         c = self.cfg.as_dict()

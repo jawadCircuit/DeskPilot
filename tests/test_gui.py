@@ -446,28 +446,50 @@ def test_settings_and_models(mock: MockHTTPServer) -> None:
         pump(30)
         assert win.cfg.get("model") == "gpt-4o" and win.model_combo.currentData() == "gpt-4o", win.cfg.get("model")
 
-        # Typing filters by name; Enter picks the first match; picking from the list persists.
-        edit.setText("nemotron")
+        # Typing filters by name; the picker previews the top match at once, Enter saves it.
+        edit.setText("nemo")
         pump(30)
         opts = [win.model_combo.itemData(i) for i in range(win.model_combo.count())]
         assert opts == ["auto", "gpt-4o", "nvidia/nemotron-3.5-lightning:free"], opts
+        assert win.model_combo.currentData() == "nvidia/nemotron-3.5-lightning:free"
+        assert win.cfg.get("model") == "gpt-4o", "a preview must not change the saved model"
         edit.returnPressed.emit()
         pump(40)
         assert win.cfg.get("model") == "nvidia/nemotron-3.5-lightning:free", win.cfg.get("model")
         assert "nemotron-3.5-lightning" in win.models_note.text(), win.models_note.text()
-        edit.setText(":FREE")  # case-insensitive substring; the saved choice is not duplicated
+
+        # Keywords ignore case and order: FREE shows every :free model, "free NEMO" narrows to one.
+        edit.setText("FREE")
         pump(30)
         opts = [win.model_combo.itemData(i) for i in range(win.model_combo.count())]
+        free_models = [m for m in many if m.lower().endswith(":free")]
         assert len(opts) == len(set(opts)) and opts[1] == "nvidia/nemotron-3.5-lightning:free", opts
-        assert "qwen/qwen3-vl-30b:free" in opts and "gpt-4o" not in opts and None not in opts, opts
-        win.model_combo.setCurrentIndex(win.model_combo.findData("qwen/qwen3-vl-30b:free"))
+        assert "gpt-4o" not in opts and None not in opts, opts
+        assert set(opts[1:]) == set(free_models), opts
+        edit.setText("free NEMO")
+        pump(30)
+        opts = [win.model_combo.itemData(i) for i in range(win.model_combo.count())]
+        assert opts == ["auto", "nvidia/nemotron-3.5-lightning:free"], opts
+        edit.setText("vl free")
+        pump(30)
+        assert win.model_combo.currentData() == "qwen/qwen3-vl-30b:free", win.model_combo.currentData()
+        edit.returnPressed.emit()
         pump(40)
         assert win.cfg.get("model") == "qwen/qwen3-vl-30b:free", win.cfg.get("model")
+
+        # Half-typed / slightly misspelled keywords still find models (letters in order).
+        edit.setText("nmtrn")
+        pump(30)
+        opts = [win.model_combo.itemData(i) for i in range(win.model_combo.count())]
+        assert opts == ["auto", "qwen/qwen3-vl-30b:free", "nvidia/nemotron-3.5-lightning:free"], opts
+        edit.returnPressed.emit()
+        pump(40)
+        assert win.cfg.get("model") == "nvidia/nemotron-3.5-lightning:free", win.cfg.get("model")
 
         # Clearing the search shows the full list again with the choice kept.
         edit.clear()
         pump(30)
-        assert win.model_combo.count() == 12 and win.model_combo.currentData() == "qwen/qwen3-vl-30b:free"
+        assert win.model_combo.count() == 12 and win.model_combo.currentData() == "nvidia/nemotron-3.5-lightning:free"
         shot(win, "settings_model_search")
 
         # Restore the original cache for anything later.
