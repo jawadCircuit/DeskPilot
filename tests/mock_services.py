@@ -46,6 +46,7 @@ class MockState:
         self.chat_reject_json_mode = False
         self.chat_reject_reasoning = False   # 400 when reasoning_effort is sent
         self.chat_reject_images = False      # 400 "Bad Request" when a message carries an image
+        self.chat_image_error_status = 0     # e.g. 503 "Provider returned error" when a message carries an image
         self.require_key = True
         # Gemini generateContent fault injection
         self.gemini_fail: list[tuple[int, str]] = []   # queued (status, message) errors returned before success
@@ -133,9 +134,13 @@ class _Handler(BaseHTTPRequestHandler):
             if st.require_key and self.headers.get("Authorization") != f"Bearer {OPENAI_KEY}":
                 self._json(401, {"error": {"message": "Incorrect API key provided: sk-***", "type": "invalid_request_error"}})
                 return
-            if st.chat_reject_images and isinstance(js, dict) and "image_url" in json.dumps(js.get("messages") or []):
-                self._json(400, {"error": {"message": "Bad Request", "type": "AI_APICallError"}})
-                return
+            if isinstance(js, dict) and "image_url" in json.dumps(js.get("messages") or []):
+                if st.chat_reject_images:
+                    self._json(400, {"error": {"message": "Bad Request", "type": "AI_APICallError"}})
+                    return
+                if st.chat_image_error_status:
+                    self._json(st.chat_image_error_status, {"error": {"message": "Provider returned error"}})
+                    return
             if st.chat_reject_reasoning and isinstance(js, dict) and "reasoning_effort" in js:
                 self._json(400, {"error": {"message": "Unsupported parameter: 'reasoning_effort' is not supported with this model."}})
                 return

@@ -633,6 +633,13 @@ class LLMClient:
                     hint = (" The selected model may be text-only - computer tasks send screenshots and need a vision-capable "
                             "model. Pick one under Settings > Models (e.g. a name containing 'vl' or 'vision').")
                     raise LLMError((exc.message or f"Provider error (HTTP {exc.status}).") + hint, status=exc.status, code=exc.code)
+                if has_images and exc.status in (500, 502, 503, 504):
+                    # The provider broke while handling the screenshot (free vision models are often overloaded
+                    # upstream). Text-only chat with the same model can still work.
+                    hint = (". The provider failed while handling the screenshot, not your key or settings - free vision "
+                            "models are often overloaded upstream. Wait a moment and retry, pick another vision-capable "
+                            "model in Settings > Models, or use a Gemini key. Text-only chat still works with this model.")
+                    raise LLMError((exc.message or f"Provider error (HTTP {exc.status}).") + hint, status=exc.status, code=exc.code)
                 if exc.status != 400:
                     raise
                 generic = any(k in low for k in ("unsupported", "not supported", "unknown", "unrecognized", "extra")) and not about_images

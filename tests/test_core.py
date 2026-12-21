@@ -107,6 +107,20 @@ def test_openai_client(mock: MockHTTPServer):
     assert client.complete([llm.Turn("user", "no image here")]) == "text still fine"
     st.chat_reject_images = False
 
+    # A provider 5xx while handling a screenshot (e.g. Kilo's free vision models): say the screenshot is
+    # the problem and that text-only chat still works.
+    st.chat_image_error_status = 503
+    n0 = len(mock.find("/chat/completions"))
+    try:
+        client.complete([llm.Turn("user", "look", [FAKE_JPEG])])
+        raise AssertionError("expected LLMError")
+    except llm.LLMError as exc:
+        assert exc.status == 503 and "screenshot" in exc.message, exc.message
+        assert "Provider returned error" in exc.message and "overloaded" in exc.message, exc.message
+    st.openai_replies = ["text still fine"]
+    assert client.complete([llm.Turn("user", "no image here")]) == "text still fine"
+    st.chat_image_error_status = 0
+
     # Providers that reject response_format: must retry transparently.
     st.chat_reject_json_mode = True
     st.openai_replies = ["plain fallback ok"]
