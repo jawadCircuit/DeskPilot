@@ -34,7 +34,7 @@ else:
 
 from PIL import Image, ImageDraw  # noqa: E402
 from PySide6.QtCore import QEventLoop, QPoint, Qt, QTimer  # noqa: E402
-from PySide6.QtGui import QColor, QPainter, QPixmap  # noqa: E402
+from PySide6.QtGui import QColor, QPainter, QPixmap, QTextCursor  # noqa: E402
 from PySide6.QtWidgets import QApplication, QScrollArea  # noqa: E402
 
 from tests.mock_services import GEMINI_KEY, OPENAI_KEY, MockHTTPServer, MockLiveServer  # noqa: E402
@@ -1632,6 +1632,70 @@ def test_key_never_shown_and_model_switch(mock: MockHTTPServer) -> None:
 
 
 # ----------------------------------------------------------------------------
+# Group 15: message field grows with wrapped text (never hides what you type)
+# ----------------------------------------------------------------------------
+def test_composer_grows_with_text(mock: MockHTTPServer) -> None:
+    win, _fake, _cfg = make_window(mock)
+    try:
+        for name, w, page, cap in (("voice", win.voice_input, "voice", 92), ("control", win.composer, "control", 96)):
+            win.show_page(page)
+            pump(120)
+            assert w.height() == 46, f"{name}: idle field should be 46 px, got {w.height()}"
+            assert w.verticalScrollBar().maximum() == 0, f"{name}: idle field must not scroll"
+            assert not w.verticalScrollBar().isVisible(), f"{name}: idle field shows a stray scrollbar"
+            # A message that wraps onto a second line: the field grows and still shows everything.
+            text = ""
+            for _ in range(60):
+                text += "wrapping words here now "
+                w.setPlainText(text)
+                pump(20)
+                if w.document().lastBlock().lineCount() >= 2:
+                    break
+            lines = w.document().lastBlock().lineCount()
+            assert lines == 2, f"{name}: test text wrapped to {lines} lines instead of 2"
+            h2 = w.height()
+            assert 46 < h2 < cap, f"{name}: two wrapped lines should grow the field (got {h2} px, cap {cap})"
+            assert w.verticalScrollBar().maximum() == 0, f"{name}: two wrapped lines should fit without scrolling"
+            assert w._document_pixels() <= w.viewport().height(), f"{name}: wrapped text is taller than the visible field"
+            shot(win, f"composer_{name}_wrapped")
+            # A very long message caps the height and scrolls with the cursor instead of hiding it.
+            w.setPlainText("many words that wrap over and over again " * 40)
+            w.moveCursor(QTextCursor.MoveOperation.End)      # as if typed at the end
+            pump(80)
+            assert w.height() == cap, f"{name}: long text should cap at {cap} px, got {w.height()}"
+            sb = w.verticalScrollBar()
+            assert sb.maximum() > 0 and sb.value() > 0, f"{name}: long text should scroll to the cursor"
+            assert sb.value() == sb.maximum(), f"{name}: the end being typed should be visible (scroll {sb.value()}/{sb.maximum()})"
+            # Clearing after Send shrinks it back to one line with no leftover scrollbar...
+            w.setPlainText("")
+            pump(60)
+            assert w.height() == 46 and w.verticalScrollBar().maximum() == 0, f"{name}: field should shrink back to 46 px after Send"
+            assert not w.verticalScrollBar().isVisible(), f"{name}: stray scrollbar returned after clearing"
+            # ...and the next message typed shows up again.
+            w.setPlainText("typed after clearing")
+            pump(40)
+            assert w.height() == 46 and w.toPlainText() == "typed after clearing"
+            w.setPlainText("")
+            pump(40)
+        # A narrower window wraps earlier, so the field must re-fit on resize.
+        win.show_page("voice")
+        pump(80)
+        win.resize(1000, 760)
+        pump(180)
+        w = win.voice_input
+        w.setPlainText("narrow window wrapping test " * 6)
+        pump(80)
+        assert w.document().lastBlock().lineCount() >= 2, "narrow-window text should wrap"
+        assert w.height() > 46, f"narrow window: wrapped text should grow the field, got {w.height()}"
+        assert w.height() == w._max_height or w._document_pixels() <= w.viewport().height(), "narrow window: typed text is cut off"
+        w.setPlainText("")
+        pump(60)
+        assert w.height() == 46, f"narrow window: field should shrink back after clearing, got {w.height()}"
+    finally:
+        close_window(win)
+
+
+# ----------------------------------------------------------------------------
 def main() -> int:
     mock = MockHTTPServer().start()
     groups = [
@@ -1649,6 +1713,7 @@ def main() -> int:
         ("stale lock recovery", lambda: test_stale_lock_recovery()),
         ("task lifecycle safety (never stuck busy)", lambda: test_task_lifecycle_safety(mock)),
         ("API key never shown + model auto-switch saved", lambda: test_key_never_shown_and_model_switch(mock)),
+        ("message field grows with wrapped text", lambda: test_composer_grows_with_text(mock)),
     ]
     passed = 0
     failed: list[tuple[str, str]] = []

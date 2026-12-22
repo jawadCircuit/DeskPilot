@@ -1072,15 +1072,19 @@ class Composer(QPlainTextEdit):
         # Placeholder candidates, longest first: the widest one that fits the field is shown.
         self._placeholders = tuple(p for p in (placeholder, short_placeholder) if p)
         self._ph = ""
+        # The theme's padding already spaces the text; a document margin on top of it makes a
+        # single line taller than the 46 px field and keeps a stray scrollbar on screen.
+        self.document().setDocumentMargin(0)
         self._fit_placeholder()
         self.setTabChangesFocus(True)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setMinimumHeight(46)
-        self.setMaximumHeight(max_height)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setAccessibleName(placeholder)
         self.textChanged.connect(self._fit)
+        # _fit pins the height with setFixedHeight (which also overwrites the widget's maximum),
+        # so the real cap lives here instead of in the widget's maximumHeight property.
+        self._max_height = int(max_height)
         self.setFixedHeight(46)
 
     def keyPressEvent(self, e) -> None:  # noqa: N802
@@ -1101,13 +1105,36 @@ class Composer(QPlainTextEdit):
     def resizeEvent(self, e) -> None:  # noqa: N802
         super().resizeEvent(e)
         self._fit_placeholder()
+        if e.oldSize().width() != e.size().width():
+            # A narrower field wraps into more lines: grow (or shrink) to match.
+            self._fit()
+
+    def _document_pixels(self) -> float:
+        """Height of the wrapped text in pixels.
+
+        QPlainTextEdit's document().size().height() counts lines, not pixels, so ask the layout
+        for the bottom of the last block instead.
+        """
+        doc = self.document()
+        margin = 2.0 * doc.documentMargin()
+        layout = doc.documentLayout()
+        last = doc.lastBlock()
+        if layout is not None and last.isValid():
+            return float(layout.blockBoundingRect(last).bottom()) + margin
+        return doc.size().height() * self.fontMetrics().lineSpacing() + margin
 
     def _fit(self) -> None:
         try:
-            doc_h = self.document().size().height()
-            h = int(min(self.maximumHeight(), max(46, doc_h + 24)))
+            self.ensurePolished()
+            cm = self.contentsMargins()
+            chrome = cm.top() + cm.bottom()          # QSS border + padding around the viewport
+            doc_h = math.ceil(self._document_pixels() - 1e-6) + 4   # + line leading QPlainTextEdit adds
+            h = int(min(self._max_height, max(46, doc_h + chrome)))
             if h != self.height():
                 self.setFixedHeight(h)
+            sb = self.verticalScrollBar()
+            if sb.maximum() == 0 and sb.value() != 0:
+                sb.setValue(0)
         except Exception:
             pass
 

@@ -135,7 +135,7 @@ app/
 tests/
   mock_services.py local mock OpenAI-compatible + Gemini REST + Gemini Live WebSocket servers
   test_core.py     offline core tests (21 groups: config + DPAPI, client protocols, model fallback, voice engines incl. local voice, stalled Live connect bounds, agent loop, actuator/vision, …)
-  test_gui.py      offscreen GUI tests against the mocks (14 groups: pages, live/local/silent voice, message queued while Live connects, task errors shown as text (never spoken), local-voice auto pick + engine menu, theme switch, stale-lock recovery, task safety, API key never shown) + screenshot generator
+  test_gui.py      offscreen GUI tests against the mocks (15 groups: pages, live/local/silent voice, message queued while Live connects, task errors shown as text (never spoken), local-voice auto pick + engine menu, theme switch, stale-lock recovery, task safety, API key never shown, message field growing with wrapped text) + screenshot generator
 tools/
   make_icon.py     renders assets/icon.ico + icon.png from the UI's vector mark
   build_exe.py     PyInstaller build → dist\DeskPilot.exe
